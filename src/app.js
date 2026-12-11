@@ -338,8 +338,8 @@ function applyTheme() {
 }
 
 function syncModalBodyLock() {
-  const anyOpen = Boolean(document.querySelector('.modal-backdrop.open'));
-  document.body.classList.toggle('modal-open', anyOpen);
+  const anyOverlayOpen = Boolean(document.querySelector('.modal-backdrop.open:not(#vault-gate)'));
+  document.body.classList.toggle('modal-open', anyOverlayOpen);
 }
 
 function openModal(id) {
@@ -1358,6 +1358,7 @@ function bindEvents() {
   });
 
   document.getElementById('btn-switch-to-new').addEventListener('click', () => {
+    document.documentElement.removeAttribute('data-vault-hint');
     document.getElementById('gate-tabs').style.display = 'grid';
     document.getElementById('gate-unlock-panel').style.display = 'none';
     document.getElementById('gate-create-panel').style.display = 'flex';
@@ -1375,6 +1376,7 @@ function bindEvents() {
       status.textContent = `Choose a passphrase of at least ${minLen} characters for ${network}.`;
       return;
     }
+    passEl.blur();
     btn.disabled = true;
     try {
       status.textContent = 'Generating real BIP-39 seed via Bark WebAssembly...';
@@ -1383,6 +1385,7 @@ function bindEvents() {
       await clearBarkWasmDatabases();
       appState.settings.cachedOnchainAddresses = {};
       const watchtowerSecret = await saveEncryptedVault({ mnemonic, network, passphrase: pass, settings: appState.settings });
+      try { localStorage.setItem('keel_has_vault', '1'); } catch { /* ignore */ }
       passEl.value = '';
       await openLiveSession({ mnemonic, watchtowerSecret, network });
     } catch (err) {
@@ -1428,6 +1431,8 @@ function bindEvents() {
       status.textContent = 'Enter a vault/capsule passphrase (min 6 characters).';
       return;
     }
+    passEl.blur();
+    mnemEl.blur();
     btn.disabled = true;
     try {
       let mnemonic = mnemEl.value.trim();
@@ -1466,6 +1471,7 @@ function bindEvents() {
         seedVerified: true,
         settings: appState.settings,
       });
+      try { localStorage.setItem('keel_has_vault', '1'); } catch { /* ignore */ }
       passEl.value = '';
       mnemEl.value = '';
       await openLiveSession({ mnemonic, watchtowerSecret, network: restoredNetwork, seedVerified: true });
@@ -2105,6 +2111,7 @@ function bindEvents() {
     clearTransientSeedModal();
     await session.close();
     await clearEncryptedVault();
+    try { localStorage.removeItem('keel_has_vault'); } catch { /* ignore */ }
     location.reload();
   });
 }
@@ -2129,10 +2136,11 @@ async function boot() {
     window.addEventListener(evt, resetIdleAutoLock, { passive: true });
   });
 
-  const gate = document.getElementById('vault-gate');
   try {
     const exists = await hasEncryptedVault();
     if (exists) {
+      try { localStorage.setItem('keel_has_vault', '1'); } catch { /* ignore */ }
+      document.documentElement.setAttribute('data-vault-hint', 'unlock');
       const meta = await getVaultMetadata();
       document.getElementById('gate-tabs').style.display = 'none';
       document.getElementById('gate-create-panel').style.display = 'none';
@@ -2140,9 +2148,11 @@ async function boot() {
       document.getElementById('gate-unlock-panel').style.display = 'flex';
       document.getElementById('gate-existing-meta').textContent =
         `Encrypted ${meta?.network || 'Signet'} vault stored in IndexedDB (AES-256-GCM). Enter passphrase to unlock.`;
+    } else {
+      try { localStorage.removeItem('keel_has_vault'); } catch { /* ignore */ }
+      document.documentElement.removeAttribute('data-vault-hint');
     }
   } finally {
-    gate?.removeAttribute('data-booting');
     requestAnimationFrame(() => {
       document.documentElement.classList.add('theme-transitions');
     });

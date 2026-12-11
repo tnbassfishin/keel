@@ -1331,29 +1331,43 @@ button, a, input, select, textarea, [role="button"] {
   display: flex;
 }
 
-/* Vault Gate uses an opaque matte canvas so the empty locked shell never bleeds or flickers on mobile */
+/* Vault Gate is a normal in-flow full-page screen (NOT position:fixed) so iOS Safari's
+   keyboard and toolbar animations never cause jumping, jitter, or GPU tearing. */
 #vault-gate {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  min-height: 100svh;
+  align-items: flex-start;
+  justify-content: center;
+  padding: clamp(24px, 9svh, 80px) 16px 32px;
   background: var(--bg-canvas);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
+  z-index: 1;
 }
 
 #vault-gate .modal {
   animation: none;
+  max-height: none;
+  overflow: visible;
 }
 
-#vault-gate[data-booting="true"] #gate-tabs,
-#vault-gate[data-booting="true"] #gate-create-panel,
-#vault-gate[data-booting="true"] #gate-restore-panel,
-#vault-gate[data-booting="true"] #gate-unlock-panel {
+/* Pre-paint unlock hint set synchronously by public/theme-boot.js (zero Create->Unlock flash) */
+html[data-vault-hint="unlock"] #gate-tabs,
+html[data-vault-hint="unlock"] #gate-create-panel,
+html[data-vault-hint="unlock"] #gate-restore-panel {
   display: none !important;
 }
 
-/* Keep the locked app shell pre-measured but invisible while the Vault Gate is open */
+html[data-vault-hint="unlock"] #gate-unlock-panel {
+  display: flex !important;
+}
+
+/* Completely remove the locked dashboard from layout flow while Vault Gate is open */
 #vault-gate.open ~ .app-shell,
 #vault-gate.open ~ .mobile-nav {
-  visibility: hidden;
-  pointer-events: none;
+  display: none !important;
 }
 
 @media (max-width: 860px) {
@@ -1869,16 +1883,27 @@ button, a, input, select, textarea, [role="button"] {
     font-size: 12px;
     width: 100%;
   }
-  .modal-backdrop {
+  .modal-backdrop:not(#vault-gate) {
     padding: calc(10px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom));
     align-items: center;
   }
-  .modal {
+  .modal-backdrop:not(#vault-gate) .modal {
     padding: 16px 14px;
     gap: 11px;
-    max-height: calc(100dvh - 20px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    max-height: calc(100svh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
     -webkit-overflow-scrolling: touch;
     overscroll-behavior: contain;
+  }
+  #vault-gate {
+    padding: calc(18px + env(safe-area-inset-top)) 12px calc(28px + env(safe-area-inset-bottom));
+    align-items: flex-start;
+  }
+  #vault-gate .modal {
+    padding: 18px 15px;
+    gap: 12px;
+    max-height: none;
+    overflow: visible;
+    box-shadow: none;
   }
   .modal-title {
     font-size: 17px;

@@ -6,7 +6,7 @@
   <meta name="referrer" content="no-referrer" />
   <meta name="theme-color" content="#161412" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
   <meta name="apple-mobile-web-app-title" content="Keel" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none';" />
   <title>Keel — Zero-Loss Bitcoin Wallet</title>
@@ -14,11 +14,12 @@
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
   <link rel="manifest" href="./manifest.webmanifest" />
+  <script src="./theme-boot.js"></script>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <!-- VAULT GATE OVERLAY (Create / Unlock / Restore Real Encrypted Wallet) -->
-  <div class="modal-backdrop open" id="vault-gate" data-booting="true" role="dialog" aria-modal="true" aria-labelledby="gate-title">
+  <!-- VAULT GATE SCREEN (Create / Unlock / Restore Real Encrypted Wallet) -->
+  <div class="modal-backdrop open" id="vault-gate" role="dialog" aria-modal="true" aria-labelledby="gate-title">
     <div class="modal" style="max-width:480px;">
       <div class="gate-brand-row" style="display:flex;align-items:center;gap:12px;">
         <div class="brand-mark" aria-hidden="true" style="background:#161412;padding:0;overflow:hidden;">

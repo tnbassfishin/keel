@@ -11,6 +11,7 @@ const CACHE_NAME = `keel-shell-${WASM_HASH_PREFIX}`;
 const PRECACHE_REL_PATHS = [
   '',
   'index.html',
+  'theme-boot.js',
   'manifest.webmanifest',
   'favicon.svg',
   'keel-logo.svg',
