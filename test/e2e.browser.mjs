@@ -260,6 +260,7 @@ describe('Keel Headless Browser E2E Suite', () => {
     await page.click('[data-view="connect"]');
 
     // 1. Switch Display Fiat Currency to EUR -> Hero fiat toggle updates to EUR
+    await page.waitForFunction(() => Boolean(localStorage.getItem('keel_btc_fiat_cache_v2')), { timeout: 5000 });
     await page.selectOption('#select-fiat-currency', 'EUR');
     assert.equal(await page.textContent('#unit-fiat-btn'), 'EUR');
     assert.match(await page.textContent('#settings-price-feed'), /€84,500\/BTC \(EUR\)/);
@@ -268,7 +269,7 @@ describe('Keel Headless Browser E2E Suite', () => {
     await page.fill('#contact-name', 'Alice');
     await page.fill('#contact-address', 'alice@second.tech');
     await page.click('#btn-add-contact');
-    assert.equal(await page.textContent('#contacts-count-pill'), '1 Saved');
+    await page.waitForFunction(() => document.getElementById('contacts-count-pill').textContent === '1 Saved', { timeout: 5000 });
     assert.match(await page.textContent('#contacts-list'), /Alice/);
     assert.match(await page.textContent('#send-contacts-bar'), /@ Alice/);
 

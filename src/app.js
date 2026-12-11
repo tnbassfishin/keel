@@ -1833,13 +1833,12 @@ function bindEvents() {
     showToast(`Saved "${name}" to your encrypted Contact Book!`);
   });
 
-  // Display Fiat Currency switcher (v1.1)
+  // Display Fiat Currency switcher (v1.1 — instant UI update before async IndexedDB save)
   document.getElementById('select-fiat-currency').addEventListener('change', async (e) => {
     const code = e.target.value;
     if (!SUPPORTED_FIAT_CURRENCIES[code]) return;
     appState.settings.fiatCurrency = code;
     localStorage.setItem('keel_fiat_currency', code);
-    await updateVaultMeta({ settings: appState.settings });
     if (appState.snapshot) {
       renderAll();
     } else {
@@ -1849,6 +1848,7 @@ function bindEvents() {
       if (priceEl) priceEl.textContent = formatPriceFeedSummary();
     }
     showToast(`Display currency switched to ${code}.`);
+    await updateVaultMeta({ settings: appState.settings });
   });
 
   // Custom Ark & Esplora Server overrides (v1.1)
