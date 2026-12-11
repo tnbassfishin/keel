@@ -111,14 +111,22 @@ html, body {
   margin: 0;
   padding: 0;
   min-height: 100%;
+  overflow-x: clip;
   background: var(--bg-canvas);
   color: var(--ink-primary);
   font-family: var(--font-sans);
   font-size: 14.5px;
   line-height: 1.5;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  touch-action: manipulation;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+button, a, input, select, textarea, [role="button"] {
+  touch-action: manipulation;
 }
 
 /* Unified High-Contrast Focus Ring */
@@ -1575,6 +1583,18 @@ html, body {
   .settings-grid-v11,
   .contact-add-row {
     grid-template-columns: 1fr;
+  }
+}
+
+/* Prevent iOS Safari & mobile browsers from auto-zooming when focusing inputs */
+@media (max-width: 860px), (hover: none) and (pointer: coarse) {
+  input,
+  select,
+  textarea,
+  .input,
+  .select,
+  .input-mono {
+    font-size: 16px !important;
   }
 }
 
