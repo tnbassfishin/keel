@@ -32,8 +32,19 @@ import {
   isValidRawTxHex,
   deriveExpectedVaultId,
   verifyVaultIdBinding,
+  isBlockedAlertIp,
+  validateAlertWebhookUrl,
+  validateAlertFormat,
 } from '../watchtower/server.js';
-import { WatchtowerClient, validateWatchtowerBaseUrl } from '../src/watchtower-client.js';
+import {
+  WatchtowerClient,
+  validateWatchtowerBaseUrl,
+  validateClientAlertWebhookUrl,
+} from '../src/watchtower-client.js';
+import {
+  wrapPassphraseWithPrf,
+  unwrapPassphraseWithPrf,
+} from '../src/passkey-unlock.js';
 import { parseScannedPaymentPayload, decodeQrFromImageFile } from '../src/qr-scanner.js';
 import { fetchLiveBtcUsdRate, isValidBtcUsdRate, getRateForCurrency } from '../src/price-feed.js';
 
@@ -1221,6 +1232,185 @@ describe('Fourth-Pass Security Audit Regressions (R4-01..R4-08)', () => {
     assert.ok(appSrc.includes('wipeRes?.blocked?.length > 0'), 'wipe handler must warn if IndexedDB deletion is blocked');
   });
 });
+
+describe('Keel v1.2 — Biometric Passkey PRF & Zero-Loss Watchtower Alerts', () => {
+  it('wraps and unwraps vault passphrases via WebAuthn PRF + HKDF-SHA256 + AES-256-GCM AAD', async () => {
+    const prfKey = crypto.randomBytes(32);
+    const wrongPrf = crypto.randomBytes(32);
+    const credIdB64 = crypto.randomBytes(32).toString('base64');
+    const prfSaltB64 = crypto.randomBytes(32).toString('base64');
+    const secretPass = 'correct-horse-battery-keel-99';
+
+    const record = await wrapPassphraseWithPrf({
+      passphrase: secretPass,
+      prfOutputBytes: prfKey,
+      credentialIdB64: credIdB64,
+      rpId: 'tnbassfishin.github.io',
+      prfSaltB64,
+    });
+
+    assert.equal(record.format, 'keel-passkey-v1');
+    assert.ok(!JSON.stringify(record).includes(secretPass), 'passphrase must never appear in plaintext');
+
+    const restored = await unwrapPassphraseWithPrf(record, prfKey);
+    assert.equal(restored, secretPass);
+
+    // Wrong PRF secret fails authentication
+    await assert.rejects(() => unwrapPassphraseWithPrf(record, wrongPrf));
+
+    // Tampered rpId or credentialId (AAD-bound) must fail authentication
+    await assert.rejects(() => unwrapPassphraseWithPrf({ ...record, rpId: 'evil.example.com' }, prfKey));
+    await assert.rejects(() =>
+      unwrapPassphraseWithPrf({ ...record, credentialId: crypto.randomBytes(32).toString('base64') }, prfKey)
+    );
+  });
+
+  it('enforces strict HTTPS & SSRF IP/DNS guards on Watchtower alert webhooks', () => {
+    assert.equal(validateAlertWebhookUrl('https://ntfy.sh/keel-private-991'), 'https://ntfy.sh/keel-private-991');
+    assert.equal(validateAlertWebhookUrl(''), '');
+    assert.equal(validateClientAlertWebhookUrl('https://ntfy.sh/keel-private-991'), 'https://ntfy.sh/keel-private-991');
+    assert.equal(validateAlertFormat('ntfy'), 'ntfy');
+    assert.equal(validateAlertFormat('json'), 'json');
+    assert.throws(() => validateAlertFormat('xml'), /Invalid alertFormat/);
+
+    // Block insecure HTTP, localhost, metadata, RFC1918, IPv6 ULA/loopback, and credentials
+    for (const bad of [
+      'http://ntfy.sh/topic',
+      'https://localhost/hook',
+      'https://127.0.0.1/hook',
+      'https://169.254.169.254/latest/meta-data',
+      'https://10.0.0.5/hook',
+      'https://192.168.1.10/hook',
+      'https://[::1]/hook',
+      'https://user:pass@ntfy.sh/topic',
+      'https://service.internal/hook',
+    ]) {
+      assert.throws(() => validateAlertWebhookUrl(bad), `must reject SSRF/insecure URL: ${bad}`);
+    }
+
+    assert.equal(isBlockedAlertIp('127.0.0.1'), true);
+    assert.equal(isBlockedAlertIp('169.254.169.254'), true);
+    assert.equal(isBlockedAlertIp('100.64.0.1'), true);
+    assert.equal(isBlockedAlertIp('::ffff:127.0.0.1'), true);
+    assert.equal(isBlockedAlertIp('fe80::1'), true);
+    assert.equal(isBlockedAlertIp('1.1.1.1'), false);
+    assert.equal(isBlockedAlertIp('2606:4700:4700::1111'), false);
+  });
+
+  it('delivers ntfy/JSON alerts, blocks DNS-rebinding & 302 redirects, and fires expiry/exit alerts', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keel-v12-alerts-'));
+    const sentAlerts = [];
+    let mockRedirectNext = false;
+
+    const srv = createWatchtowerServer({
+      dataDir: dir,
+      enableBackgroundLoop: false,
+      dnsLookupImpl: async (host) => {
+        if (host === 'rebind.evil.test') return [{ address: '169.254.169.254', family: 4 }];
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+      esploraFetchImpl: async (reqUrl) => {
+        const u = String(reqUrl);
+        if (u.endsWith('/blocks/tip/height')) return new Response('200050', { status: 200 });
+        if (u.includes('/tx/') && u.endsWith('/status')) return new Response(JSON.stringify({ confirmed: false }), { status: 200 });
+        if (u.endsWith('/txs/package')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response('not found', { status: 404 });
+      },
+      alertFetchImpl: async (reqUrl, opts) => {
+        if (mockRedirectNext) {
+          mockRedirectNext = false;
+          return new Response('', { status: 302, headers: { Location: 'http://127.0.0.1:8080/internal' } });
+        }
+        sentAlerts.push({ url: String(reqUrl), headers: opts.headers, body: opts.body, redirect: opts.redirect });
+        return new Response('ok', { status: 200 });
+      },
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const token = generateWatchtowerSecret();
+      const wrongToken = generateWatchtowerSecret();
+      const vaultId = await deriveVaultIdFromSecret(token);
+      const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+      // 1. Sync vault with ntfy webhook + VTXO in urgent exit window
+      const syncRes = await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          network: 'Signet',
+          esploraAddress: 'https://esplora.signet.2nd.dev',
+          triggerLeadBlocks: 144,
+          alertWebhookUrl: 'https://ntfy.sh/keel-secret-topic-test',
+          alertFormat: 'auto',
+          vtxos: [{ id: 'v_urgent', amountSats: 25000, expiryHeight: 200100 }],
+          presignedExits: {
+            waves: [{ wave: 0, packages: [{ vtxoId: 'v_urgent', exit: { txid: VALID_TXID_WAVE0, txHex: VALID_TX_HEX_WAVE0 } }] }],
+          },
+        }),
+      });
+      assert.equal(syncRes.status, 200);
+      const syncJson = await syncRes.json();
+      assert.equal(syncJson.alertWebhookConfigured, true);
+
+      // 2. Unauthorized /test-alert rejected with 403
+      const badAuth = await fetch(`${url}/api/v1/vaults/${vaultId}/test-alert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${wrongToken}` },
+        body: JSON.stringify({}),
+      });
+      assert.equal(badAuth.status, 403);
+
+      // 3. Authorized /test-alert sends ntfy plain text with Title & Priority and never leaks bearer token
+      const testRes = await fetch(`${url}/api/v1/vaults/${vaultId}/test-alert`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+      assert.equal(testRes.status, 200);
+      const testJson = await testRes.json();
+      assert.equal(testJson.sent, true);
+      assert.equal(testJson.format, 'ntfy');
+      assert.equal(sentAlerts.length, 1);
+      assert.equal(sentAlerts[0].redirect, 'manual');
+      assert.equal(sentAlerts[0].headers.Title, 'Keel Watchtower Alert Test');
+      assert.ok(!sentAlerts[0].body.includes(token), 'alert payload must never leak bearer secret');
+
+      // 4. DNS-rebinding host resolving to 169.254.169.254 MUST be blocked
+      const rebindRes = await fetch(`${url}/api/v1/vaults/${vaultId}/test-alert`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ alertWebhookUrl: 'https://rebind.evil.test/hook' }),
+      });
+      assert.equal(rebindRes.status, 400);
+
+      // 5. 302 redirect from webhook MUST be blocked
+      mockRedirectNext = true;
+      const redirRes = await fetch(`${url}/api/v1/vaults/${vaultId}/test-alert`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ alertWebhookUrl: 'https://hooks.example.org/keel', alertFormat: 'json' }),
+      });
+      assert.equal(redirRes.status, 400);
+
+      // 6. Live check broadcasts Wave 0 and dispatches urgent exit_wave_broadcast alert
+      const chkRes = await fetch(`${url}/api/v1/vaults/${vaultId}/check`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ dryRun: false }),
+      });
+      assert.equal(chkRes.status, 200);
+      assert.equal(sentAlerts.length, 2);
+      assert.match(sentAlerts[1].headers.Title, /Broadcast Exit Wave 1/);
+      assert.equal(sentAlerts[1].headers.Priority, 'urgent');
+    } finally {
+      await new Promise((r) => srv.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 
 
 

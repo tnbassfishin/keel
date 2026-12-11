@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://tnbassfishin.github.io/keel/"><strong>Open Live Signet / Mainnet PWA &nearr;</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/tnbassfishin/keel/releases/tag/v1.1.0">v1.1.0 Release</a>
+  <a href="https://github.com/tnbassfishin/keel/releases/tag/v1.2.0">v1.2.0 Release</a>
   &nbsp;&middot;&nbsp;
   <a href="./SECURITY.md">Security Policy</a>
   &nbsp;&middot;&nbsp;
@@ -23,15 +23,15 @@
 
 ## Why Keel?
 
-A ship's **keel** makes it self-righting and impossible to capsize. **Keel** applies the same engineering to self-custodial Bitcoin on the **Ark** protocol (`@secondts/bark` WebAssembly), designed as a **Swiss Maritime Instrument** with zero Cloudflare dependencies:
+A ship's **keel** makes it self-righting and impossible to capsize. **Keel** applies the same engineering to self-custodial Bitcoin on the **Ark** protocol (`@secondts/bark` WebAssembly), designed as a **Naval Chronometer & Archival Ledger** with zero Cloudflare dependencies:
 
 - **Real Bitcoin Signet & Mainnet in the Browser:** Runs Second's Rust/WASM Bark SDK (`@secondts/bark` v0.29.0) directly in your browser with IndexedDB persistence—verified against a pinned SHA-256 checksum at both build time and runtime, connecting live to `ark.signet.2nd.dev` (Signet), `ark.second.tech` (Mainnet), or your own **custom HTTPS / localhost Ark & Esplora endpoints**.
-- **Hardened Key Vault & Printable Swiss Backup Sheet (`src/vault-storage.js`):** Real BIP-39 mnemonic generated inside WebAssembly and encrypted at rest with **`keel-vault-v2` (PBKDF2-SHA256 600,000 iterations + AES-256-GCM + AAD header binding)**. Plaintext mnemonics are never retained in JS heap; Seed Checkup offers a crisp `@media print` **Swiss Paper Recovery Sheet** that auto-wipes from DOM after printing.
+- **Hardened Key Vault, Biometric Passkey PRF Unlock & Printable Swiss Backup Sheet (`src/vault-storage.js`, `src/passkey-unlock.js`):** Real BIP-39 mnemonic generated inside WebAssembly and encrypted at rest with **`keel-vault-v2` (PBKDF2-SHA256 600,000 iterations + AES-256-GCM + AAD header binding)**. Supports local **Face ID / Touch ID / Windows Hello unlock** via hardware-backed WebAuthn PRF (AES-256-GCM wrapped passphrase, never plaintext), plus a `@media print` **Swiss Paper Recovery Sheet** that auto-wipes from DOM after printing.
 - **Dual Ark + BDK L1 Exit Reserve (`Wallet.openWithOnchain`):** Opens both your instant Ark wallet and a real Taproot BDK on-chain wallet (with cached address persistence to prevent BIP-86 gap exhaustion) dedicated to funding unilateral P2A CPFP exits.
-- **Unified BIP-321 QR Receive & Camera/Image QR Scanner:** Generates live unified BIP-321 QR codes (Ark + optional BOLT11 Lightning + Taproot L1) and scans Bitcoin/Ark/Lightning QR codes via mobile/desktop camera or uploaded image (`src/qr-scanner.js`).
+- **Unified BIP-321 QR Receive & Camera/Image QR Scanner:** Generates live unified BIP-321 QR codes (Ark + optional BOLT11 Lightning + Taproot L1) and scans Bitcoin/Ark/Lightning QR codes via mobile/desktop camera or uploaded image (`src/qr-scanner.js`) with exact `BigInt` decimal parsing.
 - **Encrypted Contact Book & Look-Alike Spoof Guard:** Saves trusted Ark & Lightning addresses encrypted at rest in IndexedDB (HKDF-SHA256 AES-256-GCM), adds 1-tap contact chips to the Send modal, and warns when an entered Lightning Address closely resembles a saved contact.
-- **Encrypted Local Guardian + Optional 24/7 Zero-Trust Watchtower:** Automatically caches pre-signed emergency exit kits encrypted in IndexedDB with zero server required—and optionally connects over HTTPS to your own 24/7 Watchtower (`watchtower/server.js`) with mandatory random 256-bit Bearer auth, per-vault serialization locks, Esplora SSRF allowlist, and multi-wave confirmation tracking.
-- **Mistake-Proof Send Guardrails:** Blocks invisible and look-alike Unicode homoglyph attacks, verifies BIP-173/BIP-350 Bech32/Bech32m address checksums, locks authoritative invoice amounts against BIP-321 conflicts, requires **Hold-to-Send** on large transfers, and provides a **5-Second Undo Recall** window before broadcast.
+- **Encrypted Local Guardian + Optional 24/7 Zero-Trust Watchtower & Alerts:** Automatically caches pre-signed emergency exit kits encrypted in IndexedDB with zero server required—and optionally connects over HTTPS to your own 24/7 Watchtower (`watchtower/server.js`) with cryptographic `vaultId` ↔ bearer binding, per-vault serialization locks, Esplora SSRF allowlist, multi-wave `inMempool` + package confirmation tracking, and **SSRF-hardened push/webhook alerts** (`ntfy.sh`, Discord, Slack, or custom HTTPS webhooks + local PWA notifications) when VTXOs near expiry or emergency exits broadcast.
+- **Mistake-Proof Send Guardrails & Send All:** Blocks invisible and look-alike Unicode homoglyph attacks, verifies BIP-173/BIP-350 Bech32/Bech32m (v0/v1 only) and double-SHA256 Base58Check checksums, locks authoritative invoice amounts against BIP-321 conflicts, reserves pending/in-flight sends, offers fee-aware **Send All**, requires **Hold-to-Send** on large transfers, and provides a **5-Second Undo Recall** window before broadcast.
 - **Offline PWA & 7-Currency Zero-Cloudflare Pricing:** Hash-versioned Service Worker (`public/sw.js`) caches the app shell and verified WASM binary for instant offline startup, paired with live `USD / EUR / GBP / CAD / CHF / AUD / JPY` spot pricing from `mempool.space` (with Gemini USD fallback & offline caching).
 
 ---
@@ -46,7 +46,7 @@ docker compose up --build -d
 
 ## Optional 24/7 Watchtower Deployment
 
-On GitHub Pages, Keel automatically runs in **Local Guardian** mode with zero server needed. To add 24/7 offline Watchtower monitoring:
+On GitHub Pages, Keel automatically runs in **Local Guardian** mode with zero server needed. To add 24/7 offline Watchtower monitoring & alerts:
 
 - **Render (Free Tier):** Connect this repo as a Blueprint (`render.yaml` included), then paste your `https://*.onrender.com` URL into **Safety Shield → Pre-Signed Exit & Watchtower → Connect**.
 - **Fly.io:** Run `fly launch --copy-config` (`fly.toml` included with persistent `/data` volume).
@@ -56,9 +56,9 @@ On GitHub Pages, Keel automatically runs in **Local Guardian** mode with zero se
 
 ```bash
 npm ci --ignore-scripts
-npm test             # 30 security, crypto, Watchtower, Bech32m & v1.1 unit tests
+npm test             # 39 security, crypto, Watchtower, Passkey PRF & BIP-321 unit tests
 npm run build        # Verifies WASM SHA-256 checksum & builds production bundle (Vite 8)
-npm run test:e2e     # 4 headless Chromium E2E tests (PWA SW, multi-currency, contacts, QR decode, spoof shield)
+npm run test:e2e     # 6 headless Chromium E2E tests (PWA SW, camera QR, mobile viewport, alerts, contacts, spoof shield)
 npm run watchtower   # Starts Watchtower on http://127.0.0.1:8787
 npm run dev          # Starts Keel PWA on http://127.0.0.1:5173
 ```

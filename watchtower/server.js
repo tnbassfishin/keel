@@ -14,6 +14,8 @@
 
 import http from 'node:http';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,11 +26,86 @@ const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQS = 120;
 const FETCH_TIMEOUT_MS = 8_000;
 const BROADCAST_COOLDOWN_MS = 10 * 60_000; // Do not re-broadcast same txid more than once per 10 min
+const ALERT_COOLDOWN_MS = 6 * 60 * 60_000; // At most one alert per event type every 6 hours (unless test)
 
 const DEFAULT_ALLOWED_ESPLORA = [
   'https://esplora.signet.2nd.dev',
   'https://mempool.second.tech/api',
 ];
+
+/** Reject loopback, RFC1918, CGNAT, link-local/cloud-metadata, multicast, and reserved IPs (SSRF guard for alerts) */
+export function isBlockedAlertIp(rawIp) {
+  const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip) return true;
+  if (ip.startsWith('::ffff:')) {
+    return isBlockedAlertIp(ip.slice(7));
+  }
+  const ipVer = net.isIP(ip);
+  if (ipVer === 4) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a === 169 && b === 254) return true; // link-local & cloud metadata 169.254.0.0/16
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+    if (a === 192 && b === 168) return true; // RFC1918
+    if (a === 192 && b === 0) return true; // IETF protocol / TEST-NET-1
+    if (a >= 224) return true; // multicast & reserved
+    return false;
+  }
+  if (ipVer === 6) {
+    if (ip === '::' || ip === '::1') return true;
+    if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // ULA fc00::/7
+    if (/^fe[89ab]/.test(ip)) return true; // link-local fe80::/10
+    if (ip.startsWith('ff')) return true; // multicast ff00::/8
+    return false;
+  }
+  return true;
+}
+
+export function validateAlertWebhookUrl(rawUrl) {
+  const cleaned = String(rawUrl || '').trim();
+  if (!cleaned) return '';
+  if (cleaned.length > 512) {
+    throw new Error('Alert webhook URL exceeds 512 characters.');
+  }
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error('Invalid alert webhook URL format.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Alert webhook URL must use HTTPS.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Alert webhook URL must not embed credentials.');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    throw new Error('Alert webhook URL cannot target local or internal hosts.');
+  }
+  if (net.isIP(host) && isBlockedAlertIp(host)) {
+    throw new Error('Alert webhook URL cannot target private, loopback, or metadata IPs.');
+  }
+  return parsed.toString();
+}
+
+export function validateAlertFormat(rawFormat, fallback = 'auto') {
+  if (rawFormat === undefined || rawFormat === null || rawFormat === '') return fallback;
+  const f = String(rawFormat).trim().toLowerCase();
+  if (!['auto', 'ntfy', 'json'].includes(f)) {
+    throw new Error('Invalid alertFormat (must be auto, ntfy, or json).');
+  }
+  return f;
+}
 
 export function normalizeEsploraUrl(rawUrl, extraAllowed = []) {
   const allowedList = [...DEFAULT_ALLOWED_ESPLORA, ...extraAllowed]
@@ -231,6 +308,8 @@ export function createWatchtowerServer({
   checkIntervalMs = 60_000,
   enableBackgroundLoop = true,
   esploraFetchImpl = fetch,
+  alertFetchImpl = fetch,
+  dnsLookupImpl = dns.lookup,
 } = {}) {
   const vaultsDir = path.join(dataDir, 'vaults');
   fs.mkdirSync(vaultsDir, { recursive: true, mode: 0o700 });
@@ -545,6 +624,102 @@ export function createWatchtowerServer({
     return results;
   }
 
+  /** SSRF-hardened Zero-Loss alert dispatcher (ntfy.sh / Discord / Slack / JSON webhooks — v1.2) */
+  async function sendVaultAlert(vault, { event, title, message, priority = 'high', force = false, overrideUrl = null, overrideFormat = null }) {
+    const rawTarget = overrideUrl !== null ? overrideUrl : vault.alertWebhookUrl || '';
+    if (!rawTarget) {
+      return { sent: false, reason: 'not-configured' };
+    }
+    const safeUrl = validateAlertWebhookUrl(rawTarget);
+    const fmt = validateAlertFormat(overrideFormat !== null ? overrideFormat : vault.alertFormat, 'auto');
+
+    if (!force) {
+      const lastMap = vault.lastAlertAtByEvent && typeof vault.lastAlertAtByEvent === 'object' ? vault.lastAlertAtByEvent : {};
+      const prevTs = Number(lastMap[event] || 0);
+      if (prevTs > 0 && Date.now() - prevTs < ALERT_COOLDOWN_MS) {
+        return { sent: false, reason: 'cooldown' };
+      }
+    }
+
+    const parsed = new URL(safeUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!net.isIP(host)) {
+      let records;
+      try {
+        records = await dnsLookupImpl(host, { all: true });
+      } catch {
+        throw new Error(`Could not resolve alert webhook host (${host}).`);
+      }
+      if (!Array.isArray(records) || records.length === 0) {
+        throw new Error(`Alert webhook host (${host}) resolved to no addresses.`);
+      }
+      for (const rec of records) {
+        if (isBlockedAlertIp(rec?.address)) {
+          throw new Error('Alert webhook host resolves to a blocked private or loopback IP.');
+        }
+      }
+    }
+
+    const useNtfy =
+      fmt === 'ntfy' ||
+      (fmt === 'auto' && (host === 'ntfy.sh' || host.endsWith('.ntfy.sh') || host.includes('ntfy')));
+
+    let headers;
+    let body;
+    if (useNtfy) {
+      headers = {
+        'Content-Type': 'text/plain; charset=utf-8',
+        Title: String(title).replace(/[\r\n]+/g, ' ').slice(0, 120),
+        Priority: ['min', 'low', 'default', 'high', 'urgent'].includes(priority) ? priority : 'high',
+        Tags: event === 'exit_wave_broadcast' ? 'rotating_light,shield' : 'bell,shield',
+      };
+      body = `${message}\nVault: ${vault.vaultId} (${vault.network})`;
+    } else {
+      headers = { 'Content-Type': 'application/json' };
+      body = JSON.stringify({
+        service: 'keel-zero-trust-watchtower',
+        event,
+        title,
+        message,
+        text: `${title} — ${message}`,
+        content: `**${title}**\n${message}`,
+        vaultId: vault.vaultId,
+        network: vault.network,
+        tipHeight: vault.lastKnownTip || 0,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const res = await alertFetchImpl(safeUrl, {
+        method: 'POST',
+        headers,
+        body,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        throw new Error('Alert webhook returned a redirect (blocked for SSRF safety).');
+      }
+      if (!res.ok) {
+        throw new Error(`Alert webhook rejected notification (HTTP ${res.status}).`);
+      }
+      if (!vault.lastAlertAtByEvent || typeof vault.lastAlertAtByEvent !== 'object') {
+        vault.lastAlertAtByEvent = {};
+      }
+      vault.lastAlertAtByEvent[event] = Date.now();
+      const keys = Object.keys(vault.lastAlertAtByEvent);
+      if (keys.length > 16) {
+        for (const k of keys.slice(0, keys.length - 16)) delete vault.lastAlertAtByEvent[k];
+      }
+      return { sent: true, format: useNtfy ? 'ntfy' : 'json', httpStatus: res.status };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** Multi-wave emergency exit progression serialized per vaultId (F-06, R3-02) */
   function checkVault(vaultId, { dryRun = false, forceSimulateTrigger = false } = {}) {
     return withVaultLock(vaultId, async () => {
@@ -571,6 +746,8 @@ export function createWatchtowerServer({
         if (forceSimulateTrigger) return true;
         return currentTip > 0 && v.expiryHeight - currentTip <= leadBlocks;
       });
+      const earlyWarningThreshold = Math.max(leadBlocks * 2, 288);
+      const expiringSoon = vtxos.filter((v) => currentTip > 0 && v.expiryHeight - currentTip <= earlyWarningThreshold);
 
       vault.lastCheckedAt = new Date().toISOString();
 
@@ -597,14 +774,37 @@ export function createWatchtowerServer({
 
           if (waves.length > 0 && waveIdx >= waves.length) {
             broadcastReport = { mode: 'all-waves-confirmed', currentWaveIndex: waveIdx, totalWaves: waves.length };
+            await sendVaultAlert(vault, {
+              event: 'exit_confirmed',
+              title: 'Keel Emergency Exit Confirmed on L1',
+              message: `All ${waves.length} pre-signed exit wave(s) are confirmed on Bitcoin L1 at block #${currentTip}.`,
+              priority: 'default',
+            }).catch(() => {});
           } else {
             const activeWave = waves[waveIdx] || null;
             const fallbackTxs = vault.remainingExits?.transactions || [];
             const outcomes = await broadcastWaveWithDedup(vault, activeWave, fallbackTxs);
             broadcastReport = { mode: 'live-broadcast', currentWaveIndex: waveIdx, totalWaves: waves.length, outcomes };
             vault.lastEmergencyBroadcastAt = new Date().toISOString();
+            const broadcastCount = outcomes.filter((o) => !o.skipped && o.ok !== false).length;
+            if (broadcastCount > 0) {
+              await sendVaultAlert(vault, {
+                event: 'exit_wave_broadcast',
+                title: `Keel Watchtower Broadcast Exit Wave ${waveIdx + 1}`,
+                message: `${urgent.length} VTXO(s) entered the ${leadBlocks}-block expiry window at block #${currentTip}. Broadcasted ${broadcastCount} pre-signed exit package(s) to L1.`,
+                priority: 'urgent',
+              }).catch(() => {});
+            }
           }
         }
+      } else if (!dryRun && !forceSimulateTrigger && expiringSoon.length > 0) {
+        const minLeft = Math.min(...expiringSoon.map((v) => Math.max(0, v.expiryHeight - currentTip)));
+        await sendVaultAlert(vault, {
+          event: 'vtxo_expiry_warning',
+          title: 'Keel VTXO Refresh Reminder',
+          message: `${expiringSoon.length} VTXO(s) expire in ~${minLeft} blocks (block #${currentTip}). Open Keel to refresh cooperatively, or your Watchtower will auto-exit at <= ${leadBlocks} blocks.`,
+          priority: 'high',
+        }).catch(() => {});
       }
 
       writeVaultAtomic(vaultId, vault);
@@ -618,6 +818,7 @@ export function createWatchtowerServer({
         urgentVtxos: urgent,
         currentWaveIndex: Number(vault.currentWaveIndex || 0),
         hasEncryptedCapsule: Boolean(vault.encryptedCapsule),
+        alertWebhookConfigured: Boolean(vault.alertWebhookUrl),
         broadcastReport,
         lastCheckedAt: vault.lastCheckedAt,
       };
@@ -688,6 +889,8 @@ export function createWatchtowerServer({
           let validatedVtxos;
           let leadBlocks;
           let validatedCapsule;
+          let safeAlertWebhook;
+          let safeAlertFormat;
           try {
             safeEsplora = normalizeEsploraUrl(
               body.esploraAddress || existing?.esploraAddress || DEFAULT_ALLOWED_ESPLORA[0],
@@ -700,6 +903,14 @@ export function createWatchtowerServer({
               body.encryptedCapsule !== undefined
                 ? validateEncryptedCapsule(body.encryptedCapsule)
                 : existing?.encryptedCapsule || null;
+            safeAlertWebhook =
+              body.alertWebhookUrl !== undefined
+                ? validateAlertWebhookUrl(body.alertWebhookUrl)
+                : existing?.alertWebhookUrl || '';
+            safeAlertFormat =
+              body.alertFormat !== undefined
+                ? validateAlertFormat(body.alertFormat, existing?.alertFormat || 'auto')
+                : existing?.alertFormat || 'auto';
           } catch (err) {
             return { status: 400, payload: { error: err.message } };
           }
@@ -715,6 +926,9 @@ export function createWatchtowerServer({
             remainingExits: body.remainingExits !== undefined ? body.remainingExits : existing?.remainingExits || { exits: [], transactions: [] },
             presignedExits: body.presignedExits !== undefined ? body.presignedExits : existing?.presignedExits || null,
             encryptedCapsule: validatedCapsule,
+            alertWebhookUrl: safeAlertWebhook,
+            alertFormat: safeAlertFormat,
+            lastAlertAtByEvent: existing?.lastAlertAtByEvent || {},
             currentWaveIndex: body.presignedExits !== undefined ? 0 : Number(existing?.currentWaveIndex || 0),
             broadcastedTxids: pruneBroadcastedTxids(existing?.broadcastedTxids),
             lastSyncedAt: new Date().toISOString(),
@@ -733,6 +947,8 @@ export function createWatchtowerServer({
               presignedWaves: nextVault.presignedExits?.waves?.length || 0,
               remainingTxCount: nextVault.remainingExits?.transactions?.length || 0,
               hasEncryptedCapsule: Boolean(nextVault.encryptedCapsule),
+              alertWebhookConfigured: Boolean(nextVault.alertWebhookUrl),
+              alertFormat: nextVault.alertFormat,
               lastSyncedAt: nextVault.lastSyncedAt,
             },
           };
@@ -760,6 +976,55 @@ export function createWatchtowerServer({
           forceSimulateTrigger: Boolean(body.forceSimulateTrigger),
         });
         return sendJson(req, res, 200, report);
+      }
+
+      const testAlertMatch = pathname.match(/^\/api\/v1\/vaults\/([a-zA-Z0-9_-]{8,64})\/test-alert$/);
+      if (req.method === 'POST' && testAlertMatch) {
+        const bearer = extractMandatoryBearer(req);
+        if (!bearer) return sendJson(req, res, 401, { error: 'Authorization Bearer token required.' });
+        const vaultId = testAlertMatch[1];
+        if (!verifyVaultIdBinding(vaultId, bearer)) {
+          return sendJson(req, res, 403, { error: 'Vault ID does not match bearer token derivation.' });
+        }
+        const body = await readBody(req);
+        const alertOutcome = await withVaultLock(vaultId, async () => {
+          const vault = readVault(vaultId);
+          if (!vault) return { status: 404, payload: { error: 'Vault not found. Sync your vault first.' } };
+          if (!verifyBearerHash(bearer, vault.authTokenHash)) {
+            return { status: 403, payload: { error: 'Unauthorized vault bearer token.' } };
+          }
+          let overrideUrl = null;
+          let overrideFormat = null;
+          try {
+            if (body.alertWebhookUrl !== undefined && String(body.alertWebhookUrl).trim()) {
+              overrideUrl = validateAlertWebhookUrl(body.alertWebhookUrl);
+            }
+            if (body.alertFormat !== undefined) {
+              overrideFormat = validateAlertFormat(body.alertFormat, vault.alertFormat || 'auto');
+            }
+          } catch (err) {
+            return { status: 400, payload: { error: err.message } };
+          }
+          if (!overrideUrl && !vault.alertWebhookUrl) {
+            return { status: 400, payload: { error: 'No alert webhook URL configured for this vault.' } };
+          }
+          try {
+            const resAlert = await sendVaultAlert(vault, {
+              event: 'test_alert',
+              title: 'Keel Watchtower Alert Test',
+              message: `Zero-Loss alerts are armed for ${vault.vtxos?.length || 0} VTXO(s) on ${vault.network}. Zero private keys stored.`,
+              priority: 'default',
+              force: true,
+              overrideUrl,
+              overrideFormat,
+            });
+            writeVaultAtomic(vaultId, vault);
+            return { status: 200, payload: { ok: true, ...resAlert } };
+          } catch (err) {
+            return { status: 400, payload: { error: err.message } };
+          }
+        });
+        return sendJson(req, res, alertOutcome.status, alertOutcome.payload);
       }
 
       const capsuleMatch = pathname.match(/^\/api\/v1\/vaults\/([a-zA-Z0-9_-]{8,64})\/capsule$/);
@@ -796,6 +1061,10 @@ export function createWatchtowerServer({
         if (!verifyBearerHash(bearer, vault.authTokenHash)) {
           return sendJson(req, res, 403, { error: 'Unauthorized vault bearer token.' });
         }
+        let alertWebhookHost = '';
+        if (vault.alertWebhookUrl) {
+          try { alertWebhookHost = new URL(vault.alertWebhookUrl).hostname; } catch { /* ignore */ }
+        }
         return sendJson(req, res, 200, {
           vaultId: vault.vaultId,
           network: vault.network,
@@ -806,6 +1075,9 @@ export function createWatchtowerServer({
           currentWaveIndex: Number(vault.currentWaveIndex || 0),
           remainingTxCount: vault.remainingExits?.transactions?.length || 0,
           hasEncryptedCapsule: Boolean(vault.encryptedCapsule),
+          alertWebhookConfigured: Boolean(vault.alertWebhookUrl),
+          alertWebhookHost,
+          alertFormat: vault.alertFormat || 'auto',
           lastSyncedAt: vault.lastSyncedAt,
           lastCheckedAt: vault.lastCheckedAt || null,
           lastKnownTip: vault.lastKnownTip || 0,

@@ -16,8 +16,21 @@ import {
   getLocalExitSnapshot,
   saveEncryptedContacts,
   getEncryptedContacts,
+  savePasskeyRecord,
+  getPasskeyRecord,
+  hasPasskeyRecord,
+  clearPasskeyRecord,
 } from './vault-storage.js';
-import { WatchtowerClient, validateWatchtowerBaseUrl } from './watchtower-client.js';
+import {
+  isPasskeySupported,
+  enrollBiometricPasskey,
+  unlockWithBiometricPasskey,
+} from './passkey-unlock.js';
+import {
+  WatchtowerClient,
+  validateWatchtowerBaseUrl,
+  validateClientAlertWebhookUrl,
+} from './watchtower-client.js';
 import {
   BARK_CONSTANTS,
   SUPPORTED_FIAT_CURRENCIES,
@@ -57,6 +70,8 @@ const appState = {
   theme: localStorage.getItem('bark_theme') || 'light',
   unit: 'sats',
   unlocked: false,
+  biometricEnrolled: false,
+  lastExpiryNotifKey: '',
   network: 'Signet',
   seedVerified: false,
   capsuleExported: false,
@@ -90,6 +105,8 @@ const appState = {
     hotCapSat: 2000000,
     coldAddress: '',
     watchtowerUrl: defaultWatchtowerUrl,
+    alertWebhookUrl: '',
+    alertFormat: 'auto',
     fiatCurrency: SUPPORTED_FIAT_CURRENCIES[savedFiatPref] ? savedFiatPref : 'USD',
     customServer: '',
     customEsplora: '',
@@ -770,9 +787,110 @@ function renderAll() {
   if (customArkEl && document.activeElement !== customArkEl) customArkEl.value = appState.settings.customServer || '';
   const customEspEl = document.getElementById('input-custom-esplora');
   if (customEspEl && document.activeElement !== customEspEl) customEspEl.value = appState.settings.customEsplora || '';
+  const alertUrlEl = document.getElementById('input-alert-webhook');
+  if (alertUrlEl && document.activeElement !== alertUrlEl) alertUrlEl.value = appState.settings.alertWebhookUrl || '';
+  const alertFmtEl = document.getElementById('select-alert-format');
+  if (alertFmtEl) alertFmtEl.value = appState.settings.alertFormat || 'auto';
 
+  renderBiometricAndAlertsUi();
   renderContacts();
   renderCoins();
+}
+
+function renderBiometricAndAlertsUi() {
+  const pill = document.getElementById('biometric-status-pill');
+  const enrollInput = document.getElementById('biometric-enroll-pass');
+  const enableBtn = document.getElementById('btn-enable-biometric');
+  const disableBtn = document.getElementById('btn-disable-biometric');
+  const helper = document.getElementById('biometric-helper-text');
+  const supported = isPasskeySupported();
+
+  if (pill) {
+    if (!supported) {
+      pill.textContent = 'Unsupported';
+      pill.className = 'pill-status warn';
+    } else if (appState.biometricEnrolled) {
+      pill.textContent = 'Face ID / Passkey On';
+      pill.className = 'pill-status ok';
+    } else {
+      pill.textContent = 'Off';
+      pill.className = 'pill-status warn';
+    }
+  }
+  if (enableBtn) {
+    enableBtn.disabled = !supported;
+    enableBtn.style.display = appState.biometricEnrolled ? 'none' : 'inline-flex';
+  }
+  if (enrollInput) {
+    enrollInput.disabled = !supported;
+    enrollInput.style.display = appState.biometricEnrolled ? 'none' : 'block';
+  }
+  if (disableBtn) {
+    disableBtn.style.display = appState.biometricEnrolled ? 'inline-flex' : 'none';
+  }
+  if (helper) {
+    if (!supported) {
+      helper.textContent = 'WebAuthn Passkey PRF requires a secure HTTPS browser with platform biometrics. Your passphrase unlock remains active.';
+    } else if (appState.biometricEnrolled) {
+      helper.textContent = 'Biometric unlock is armed on this device (AES-256-GCM wrapped via WebAuthn PRF). Passphrase remains your universal backup.';
+    } else {
+      helper.textContent = 'Wraps your local passphrase using hardware-backed WebAuthn PRF + AES-256-GCM. Passphrase always stays your universal backup.';
+    }
+  }
+
+  const notifBtn = document.getElementById('btn-enable-browser-notifs');
+  if (notifBtn) {
+    if (typeof Notification === 'undefined') {
+      notifBtn.textContent = 'Device Notifications Unavailable';
+      notifBtn.disabled = true;
+    } else if (Notification.permission === 'granted') {
+      notifBtn.textContent = 'Device Notifications Enabled';
+      notifBtn.disabled = false;
+    } else if (Notification.permission === 'denied') {
+      notifBtn.textContent = 'Notifications Blocked in Browser';
+      notifBtn.disabled = true;
+    } else {
+      notifBtn.textContent = 'Enable Device Notifications';
+      notifBtn.disabled = false;
+    }
+  }
+}
+
+async function showLocalDeviceNotification(title, body) {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    if (reg && typeof reg.showNotification === 'function') {
+      await reg.showNotification(title, {
+        body,
+        icon: './apple-touch-icon.png',
+        badge: './favicon.svg',
+        tag: 'keel-zero-loss-alert',
+      });
+      return;
+    }
+    new Notification(title, { body, icon: './apple-touch-icon.png' });
+  } catch {
+    // Non-fatal if OS/browser suppresses background notifications
+  }
+}
+
+function maybeSendBrowserExpiryNotification() {
+  if (!appState.snapshot || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  const tip = appState.snapshot.tipHeight || 0;
+  if (tip <= 0) return;
+  const expiringSoon = (appState.snapshot.vtxos || []).filter(
+    (v) => v.state?.type === 'spendable' && v.expiryHeight - tip <= 288
+  );
+  if (expiringSoon.length === 0) return;
+  const minLeft = Math.min(...expiringSoon.map((v) => Math.max(0, v.expiryHeight - tip)));
+  const key = `${expiringSoon.length}:${Math.floor(minLeft / 12)}`;
+  if (appState.lastExpiryNotifKey === key) return;
+  appState.lastExpiryNotifKey = key;
+  showLocalDeviceNotification(
+    'Keel VTXO Refresh Reminder',
+    `${expiringSoon.length} VTXO(s) expire in ~${minLeft} blocks. Open Keel to refresh cooperatively or let your Watchtower handle exit.`
+  );
 }
 
 /** Render Encrypted Contact Book in Vault Settings and 1-tap chips in Send modal (v1.1) */
@@ -982,6 +1100,8 @@ async function syncWatchtower(encryptedCapsule = null) {
       remainingExits: bundle.remainingExits,
       presignedExits: bundle.presignedExits,
       triggerLeadBlocks: bundle.network === 'Bitcoin' ? 144 : 18,
+      alertWebhookUrl: appState.settings.alertWebhookUrl || '',
+      alertFormat: appState.settings.alertFormat || 'auto',
       ...(encryptedCapsule ? { encryptedCapsule } : {}),
     });
     appState.watchtowerStatus = {
@@ -991,6 +1111,7 @@ async function syncWatchtower(encryptedCapsule = null) {
       armedVtxos: res.armedVtxos,
       presignedWaves: res.presignedWaves,
       hasEncryptedCapsule: res.hasEncryptedCapsule,
+      alertWebhookConfigured: Boolean(res.alertWebhookConfigured),
       lastSyncedAt: res.lastSyncedAt,
     };
   } catch {
@@ -1000,6 +1121,7 @@ async function syncWatchtower(encryptedCapsule = null) {
       online: false,
     };
   }
+  maybeSendBrowserExpiryNotification();
   renderAll();
 }
 
@@ -1020,6 +1142,7 @@ async function openLiveSession({ mnemonic, watchtowerSecret, network, seedVerifi
   appState.network = network;
   appState.seedVerified = seedVerified;
   appState.capsuleExported = capsuleExported;
+  appState.biometricEnrolled = await hasPasskeyRecord();
   appState.settings = {
     ...appState.settings,
     ...settings,
@@ -1446,6 +1569,33 @@ function bindEvents() {
       status.textContent = `Could not create wallet: ${err.message}`;
     } finally {
       btn.disabled = false;
+    }
+  });
+
+  // Unlock Existing Encrypted Vault via Passkey Biometrics (WebAuthn PRF — v1.2)
+  document.getElementById('btn-unlock-biometric')?.addEventListener('click', async () => {
+    const status = document.getElementById('gate-status');
+    const bioBtn = document.getElementById('btn-unlock-biometric');
+    const passBtn = document.getElementById('btn-unlock-vault');
+    bioBtn.disabled = true;
+    if (passBtn) passBtn.disabled = true;
+    try {
+      const rec = await getPasskeyRecord();
+      if (!rec) throw new Error('No biometric passkey found on this device. Unlock with your passphrase.');
+      status.textContent = 'Waiting for Face ID / biometric confirmation...';
+      const unwrappedPass = await unlockWithBiometricPasskey(rec);
+      status.textContent = 'Decrypting IndexedDB vault...';
+      const unlocked = await unlockWithBackoff(unwrappedPass, (msg) => {
+        status.textContent = msg;
+      });
+      await openLiveSession(unlocked);
+    } catch (err) {
+      status.textContent = err?.name === 'NotAllowedError'
+        ? 'Biometric prompt canceled. Try again or enter your passphrase.'
+        : err.message;
+    } finally {
+      bioBtn.disabled = false;
+      if (passBtn) passBtn.disabled = false;
     }
   });
 
@@ -2140,18 +2290,148 @@ function bindEvents() {
       wtInput.value = appState.settings.watchtowerUrl || '';
       return;
     }
+
+    const alertUrlEl = document.getElementById('input-alert-webhook');
+    const alertFmtEl = document.getElementById('select-alert-format');
+    let safeAlertUrl = appState.settings.alertWebhookUrl || '';
+    if (alertUrlEl) {
+      try {
+        safeAlertUrl = validateClientAlertWebhookUrl(alertUrlEl.value.trim());
+      } catch (err) {
+        const statusEl = document.getElementById('alert-config-status');
+        if (statusEl) statusEl.textContent = err.message;
+        showToast(err.message);
+        alertUrlEl.value = appState.settings.alertWebhookUrl || '';
+        return;
+      }
+    }
+
     appState.settings.homoglyphGuard = document.getElementById('toggle-homoglyph').checked;
     appState.settings.undoBuffer = document.getElementById('toggle-undo-buffer').checked;
     appState.settings.cooloffThresholdSat = parseStrictSatoshis(document.getElementById('input-cooloff-sats').value) || 100000;
     appState.settings.hotCapSat = parseStrictSatoshis(document.getElementById('input-hot-cap').value) || 2000000;
     appState.settings.coldAddress = document.getElementById('input-cold-addr').value.trim();
     appState.settings.watchtowerUrl = safeWt;
+    appState.settings.alertWebhookUrl = safeAlertUrl;
+    if (alertFmtEl) appState.settings.alertFormat = alertFmtEl.value || 'auto';
     watchtower.setBaseUrl(safeWt);
     await updateVaultMeta({ settings: appState.settings });
     await syncWatchtower();
   };
-  ['toggle-homoglyph', 'toggle-undo-buffer', 'input-cooloff-sats', 'input-hot-cap', 'input-cold-addr', 'input-watchtower-url'].forEach((id) => {
-    document.getElementById(id).addEventListener('change', persistSettings);
+  [
+    'toggle-homoglyph',
+    'toggle-undo-buffer',
+    'input-cooloff-sats',
+    'input-hot-cap',
+    'input-cold-addr',
+    'input-watchtower-url',
+    'input-alert-webhook',
+    'select-alert-format',
+  ].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', persistSettings);
+  });
+
+  // Biometric Passkey PRF Enrollment & Disable (v1.2)
+  document.getElementById('btn-enable-biometric')?.addEventListener('click', async () => {
+    const passEl = document.getElementById('biometric-enroll-pass');
+    const btn = document.getElementById('btn-enable-biometric');
+    const pass = passEl?.value || '';
+    if (!pass) {
+      showToast('Enter your current vault passphrase first to bind biometric unlock.');
+      return;
+    }
+    btn.disabled = true;
+    try {
+      await unlockWithBackoff(pass, (msg) => showToast(msg));
+      const record = await enrollBiometricPasskey(pass);
+      await savePasskeyRecord(record);
+      passEl.value = '';
+      appState.biometricEnrolled = true;
+      renderBiometricAndAlertsUi();
+      showToast('Face ID / Biometric Unlock enabled! Your passphrase stays your universal backup.');
+    } catch (err) {
+      showToast(err?.name === 'NotAllowedError' ? 'Biometric enrollment was canceled.' : err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btn-disable-biometric')?.addEventListener('click', async () => {
+    await clearPasskeyRecord();
+    appState.biometricEnrolled = false;
+    renderBiometricAndAlertsUi();
+    showToast('Biometric unlock disabled. Passphrase unlock remains active.');
+  });
+
+  // Zero-Loss Watchtower Test Alert & Browser Device Notifications (v1.2)
+  document.getElementById('btn-test-alert')?.addEventListener('click', async () => {
+    const alertUrlEl = document.getElementById('input-alert-webhook');
+    const alertFmtEl = document.getElementById('select-alert-format');
+    const statusEl = document.getElementById('alert-config-status');
+    const btn = document.getElementById('btn-test-alert');
+    const rawUrl = alertUrlEl?.value.trim() || '';
+    const fmt = alertFmtEl?.value || 'auto';
+
+    let safeAlertUrl = '';
+    try {
+      safeAlertUrl = validateClientAlertWebhookUrl(rawUrl);
+    } catch (err) {
+      showToast(err.message);
+      if (statusEl) statusEl.textContent = err.message;
+      return;
+    }
+    if (!safeAlertUrl) {
+      showToast('Enter an HTTPS alert webhook URL (e.g. https://ntfy.sh/your-private-topic) first.');
+      return;
+    }
+
+    btn.disabled = true;
+    try {
+      appState.settings.alertWebhookUrl = safeAlertUrl;
+      appState.settings.alertFormat = fmt;
+      await updateVaultMeta({ settings: appState.settings });
+      await syncWatchtower();
+      if (!appState.watchtowerStatus.online || !appState.watchtowerVaultId) {
+        const msg = 'Saved alert URL locally. Configure and connect a remote Watchtower endpoint to deliver 24/7 offline alerts.';
+        if (statusEl) statusEl.textContent = msg;
+        showToast(msg);
+        return;
+      }
+      const res = await watchtower.sendTestAlert(appState.watchtowerVaultId, {
+        alertWebhookUrl: safeAlertUrl,
+        alertFormat: fmt,
+      });
+      const okMsg = `Test alert delivered (${res.format?.toUpperCase() || 'OK'}, HTTP ${res.httpStatus || 200})!`;
+      if (statusEl) statusEl.textContent = okMsg;
+      showToast(okMsg);
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Test alert failed: ${err.message}`;
+      showToast(`Test alert failed: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btn-enable-browser-notifs')?.addEventListener('click', async () => {
+    if (typeof Notification === 'undefined') {
+      showToast('Device notifications are not available in this browser.');
+      return;
+    }
+    try {
+      const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+      renderBiometricAndAlertsUi();
+      if (perm === 'granted') {
+        await showLocalDeviceNotification(
+          'Keel Zero-Loss Alerts Enabled',
+          'You will be notified if any VTXO nears expiry while Keel is open.'
+        );
+        showToast('Device notifications enabled!');
+      } else {
+        showToast('Notification permission was not granted.');
+      }
+    } catch (err) {
+      showToast(`Could not enable notifications: ${err.message}`);
+    }
   });
 
   // Lock & Confirmed Complete Wipe (F-10)
@@ -2194,6 +2474,7 @@ async function boot() {
   if (fiatSel) fiatSel.value = appState.settings.fiatCurrency;
   const fiatBtn = document.getElementById('unit-fiat-btn');
   if (fiatBtn) fiatBtn.textContent = appState.settings.fiatCurrency;
+  renderBiometricAndAlertsUi();
   renderContacts();
   registerOfflinePwa();
   refreshBtcUsdRate();
@@ -2211,12 +2492,17 @@ async function boot() {
       try { localStorage.setItem('keel_has_vault', '1'); } catch { /* ignore */ }
       document.documentElement.setAttribute('data-vault-hint', 'unlock');
       const meta = await getVaultMetadata();
+      const hasBio = isPasskeySupported() && (await hasPasskeyRecord());
+      appState.biometricEnrolled = hasBio;
       document.getElementById('gate-tabs').style.display = 'none';
       document.getElementById('gate-create-panel').style.display = 'none';
       document.getElementById('gate-restore-panel').style.display = 'none';
       document.getElementById('gate-unlock-panel').style.display = 'flex';
-      document.getElementById('gate-existing-meta').textContent =
-        `Encrypted ${meta?.network || 'Signet'} vault stored in IndexedDB (AES-256-GCM). Enter passphrase to unlock.`;
+      const bioBtn = document.getElementById('btn-unlock-biometric');
+      if (bioBtn) bioBtn.style.display = hasBio ? 'inline-flex' : 'none';
+      document.getElementById('gate-existing-meta').textContent = hasBio
+        ? `Encrypted ${meta?.network || 'Signet'} vault ready. Unlock with Face ID / Biometrics or your passphrase.`
+        : `Encrypted ${meta?.network || 'Signet'} vault stored in IndexedDB (AES-256-GCM). Enter passphrase to unlock.`;
     } else {
       try { localStorage.removeItem('keel_has_vault'); } catch { /* ignore */ }
       document.documentElement.removeAttribute('data-vault-hint');

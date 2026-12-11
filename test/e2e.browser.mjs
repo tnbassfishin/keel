@@ -282,6 +282,16 @@ describe('Keel Headless Browser E2E Suite', () => {
       { timeout: 3000 }
     );
 
+    // 4. v1.2 Biometric Unlock & Zero-Loss Alerts card rejects insecure HTTP webhook URLs
+    assert.ok(await page.isVisible('#biometric-status-pill'));
+    assert.ok(await page.isVisible('#btn-test-alert'));
+    await page.fill('#input-alert-webhook', 'http://ntfy.sh/insecure-topic');
+    await page.click('#btn-test-alert');
+    await page.waitForFunction(
+      () => document.getElementById('alert-config-status').textContent.includes('must use HTTPS'),
+      { timeout: 3000 }
+    );
+
     assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`);
     await context.close();
   });

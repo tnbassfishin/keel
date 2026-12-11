@@ -48,6 +48,10 @@
           <label for="unlock-passphrase">Vault Passphrase</label>
           <input class="input" id="unlock-passphrase" type="password" placeholder="Enter your vault passphrase" autocomplete="current-password" />
         </div>
+        <button class="btn btn-primary" id="btn-unlock-biometric" type="button" style="display:none;align-items:center;justify-content:center;gap:8px;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 11c0 3.517-1.009 6.799-2.753 9.571m-3.44-2.04.054-.09A13.916 13.916 0 0 0 8 11a4 4 0 1 1 8 0c0 1.017-.07 2.019-.203 3m-2.118 6.844A21.88 21.88 0 0 0 15.171 17m3.839 1.132c.645-2.266.99-4.659.99-7.132A8 8 0 0 0 8 4.07M3 15.364c.64-1.319 1-2.8 1-4.364 0-1.457.39-2.823 1.07-4"></path></svg>
+          Unlock with Face ID / Biometrics
+        </button>
         <button class="btn btn-primary" id="btn-unlock-vault" type="button">Unlock Keel</button>
         <button class="btn btn-ghost" id="btn-switch-to-new" type="button">Or create / restore a different wallet</button>
       </div>
@@ -560,6 +564,49 @@
             <button class="btn btn-secondary btn-sm" id="btn-lock-vault" type="button">Lock Vault</button>
             <button class="btn btn-ghost btn-sm" id="btn-wipe-vault" type="button" style="color:var(--danger-red);border-color:transparent;">Wipe Local Vault</button>
           </div>
+        </div>
+
+        <!-- BIOMETRIC UNLOCK & ZERO-LOSS ALERTS (v1.2) -->
+        <div class="card">
+          <div class="section-header">
+            <div>
+              <h2 class="section-title">Biometric Unlock &amp; Zero-Loss Alerts</h2>
+              <p class="section-subtitle">Unlock locally with Face ID / Touch ID (WebAuthn PRF) and receive instant Watchtower alerts via ntfy.sh, Discord, Slack, or PWA notifications.</p>
+            </div>
+            <span class="pill-status ok" id="biometric-status-pill">Off</span>
+          </div>
+
+          <div class="settings-grid-v11">
+            <div class="field">
+              <label for="biometric-enroll-pass">Face ID / Touch ID Passkey Unlock (Local Only)</label>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <input class="input" id="biometric-enroll-pass" type="password" placeholder="Confirm vault passphrase once to enable" autocomplete="current-password" style="flex:1;min-width:180px;" />
+                <button class="btn btn-primary btn-sm" id="btn-enable-biometric" type="button">Enable Biometrics</button>
+                <button class="btn btn-ghost btn-sm" id="btn-disable-biometric" type="button" style="display:none;color:var(--danger-red);">Disable</button>
+              </div>
+              <div id="biometric-helper-text" style="font-size:12px;color:var(--ink-muted);margin-top:4px;">Wraps your local passphrase using hardware-backed WebAuthn PRF + AES-256-GCM. Passphrase always stays your universal backup.</div>
+            </div>
+          </div>
+
+          <div class="settings-grid-v11" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border-hairline);">
+            <div class="field">
+              <label for="input-alert-webhook">Watchtower Alert Webhook (HTTPS: ntfy.sh, Discord, Slack, or custom)</label>
+              <input class="input input-mono" id="input-alert-webhook" type="text" placeholder="https://ntfy.sh/your-private-keel-topic" maxlength="512" />
+            </div>
+            <div class="field">
+              <label for="select-alert-format">Alert Payload Format</label>
+              <select class="select" id="select-alert-format">
+                <option value="auto" selected>Auto (ntfy / Discord / Slack / JSON)</option>
+                <option value="ntfy">ntfy Push Notification (Plain Text)</option>
+                <option value="json">Generic JSON Webhook</option>
+              </select>
+            </div>
+          </div>
+          <div class="button-group" style="margin-top:12px;">
+            <button class="btn btn-secondary btn-sm" id="btn-test-alert" type="button">Save &amp; Send Test Alert</button>
+            <button class="btn btn-ghost btn-sm" id="btn-enable-browser-notifs" type="button">Enable Device Notifications</button>
+          </div>
+          <div id="alert-config-status" style="font-size:12px;color:var(--ink-muted);margin-top:6px;">Alerts fire when VTXOs near expiry, an emergency exit wave broadcasts, or L1 exits confirm. Zero keys or seeds ever leave your device.</div>
         </div>
 
         <!-- ENCRYPTED CONTACT BOOK (v1.1) -->

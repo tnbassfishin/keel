@@ -113,4 +113,47 @@ export class WatchtowerClient {
   fetchEncryptedCapsule(vaultId) {
     return this._fetch(`/api/v1/vaults/${encodeURIComponent(vaultId)}/capsule`);
   }
+
+  sendTestAlert(vaultId, { alertWebhookUrl = undefined, alertFormat = undefined } = {}) {
+    const payload = {};
+    if (alertWebhookUrl !== undefined) payload.alertWebhookUrl = validateClientAlertWebhookUrl(alertWebhookUrl);
+    if (alertFormat !== undefined) payload.alertFormat = alertFormat;
+    return this._fetch(`/api/v1/vaults/${encodeURIComponent(vaultId)}/test-alert`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+}
+
+export function validateClientAlertWebhookUrl(rawUrl) {
+  const cleaned = String(rawUrl || '').trim();
+  if (!cleaned) return '';
+  if (cleaned.length > 512) {
+    throw new Error('Alert webhook URL exceeds 512 characters.');
+  }
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error('Invalid alert webhook URL format.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Alert webhook URL must use HTTPS (e.g. https://ntfy.sh/your-topic).');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Alert webhook URL must not embed credentials.');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    throw new Error('Alert webhook URL cannot target localhost or internal network hosts.');
+  }
+  return parsed.toString();
 }

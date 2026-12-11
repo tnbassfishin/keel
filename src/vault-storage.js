@@ -18,6 +18,7 @@ const STORE_NAME = 'vaults';
 const VAULT_RECORD_KEY = 'primary_vault';
 const LOCAL_EXIT_KEY = 'local_exit_snapshot_enc';
 const CONTACTS_KEY = 'encrypted_contacts_v1';
+const PASSKEY_KEY = 'vault_passkey_v1';
 
 const BARK_INDEXED_DBS = [
   'bark-zl-ark-signet',
@@ -150,6 +151,7 @@ export async function saveEncryptedVault({
   const secret = watchtowerSecret || generateWatchtowerSecret();
   const minLen = network === 'Bitcoin' ? 10 : 6;
   const encryptedSeed = await encryptRecoveryCapsule({ mnemonic, network, watchtowerSecret: secret }, passphrase, minLen);
+  await idbDelete(PASSKEY_KEY);
   await idbPut(VAULT_RECORD_KEY, {
     encryptedSeed,
     network,
@@ -229,9 +231,10 @@ export async function clearBarkWasmDatabases() {
   };
 }
 
-/** Complete wipe: clears Keel vault, encrypted exit snapshots, contacts, and all Bark/BDK IndexedDB stores (F-10, R4-04) */
+/** Complete wipe: clears Keel vault, biometric passkey binding, encrypted exit snapshots, contacts, and all Bark/BDK IndexedDB stores (F-10, R4-04) */
 export async function clearEncryptedVault() {
   await idbDelete(VAULT_RECORD_KEY);
+  await idbDelete(PASSKEY_KEY);
   const wasmClear = await clearBarkWasmDatabases();
   await closeVaultDb();
   return wasmClear;
@@ -285,4 +288,26 @@ export async function getEncryptedContacts(sessionAesKey) {
   } catch {
     return [];
   }
+}
+
+/** Store hardware-backed WebAuthn PRF wrapped passphrase record (v1.2) */
+export async function savePasskeyRecord(record) {
+  if (!record || record.format !== 'keel-passkey-v1') {
+    throw new Error('Invalid passkey record.');
+  }
+  await idbPut(PASSKEY_KEY, record);
+}
+
+export async function getPasskeyRecord() {
+  const rec = await idbGet(PASSKEY_KEY);
+  return rec && rec.format === 'keel-passkey-v1' ? rec : null;
+}
+
+export async function hasPasskeyRecord() {
+  const rec = await getPasskeyRecord();
+  return Boolean(rec);
+}
+
+export async function clearPasskeyRecord() {
+  await idbDelete(PASSKEY_KEY);
 }
