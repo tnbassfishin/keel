@@ -10,7 +10,8 @@
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
-    "watchtower": "node watchtower/server.js"
+    "watchtower": "node watchtower/server.js",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "@secondts/bark": "^0.29.0",

@@ -4,18 +4,25 @@ services:
       context: .
       dockerfile: Dockerfile.watchtower
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
       - "127.0.0.1:8787:8787"
     volumes:
-      - watchtower_data:/app/watchtower
+      - watchtower_data:/data
 
   web:
     build:
       context: .
       dockerfile: Dockerfile.web
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
-      - watchtower
+      watchtower:
+        condition: service_healthy
     ports:
       - "8080:80"
 

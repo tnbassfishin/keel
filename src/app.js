@@ -21,6 +21,8 @@ import {
   encryptRecoveryCapsule,
   decryptRecoveryCapsule,
   scanDestinationSafety,
+  deriveWatchtowerAuthToken,
+  escapeHtml,
   formatAmount,
 } from './zero-loss-engine.js';
 
@@ -28,6 +30,7 @@ const session = new RealBarkSession();
 const isStaticGithubPages = typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
 const defaultWatchtowerUrl = isStaticGithubPages ? '' : '/watchtower-api';
 const watchtower = new WatchtowerClient(defaultWatchtowerUrl || '/watchtower-api');
+const AUTO_LOCK_IDLE_MS = 15 * 60 * 1000; // 15-minute idle vault auto-lock
 
 const appState = {
   theme: localStorage.getItem('bark_theme') || 'light',
@@ -68,6 +71,19 @@ let holdProgressPct = 0;
 let parseDebounce = null;
 let recvDebounce = null;
 let autoSyncTimer = null;
+let idleLockTimer = null;
+
+function resetIdleAutoLock() {
+  clearTimeout(idleLockTimer);
+  if (!appState.unlocked) return;
+  idleLockTimer = setTimeout(async () => {
+    if (!appState.unlocked) return;
+    await session.close();
+    appState.unlocked = false;
+    appState.mnemonic = '';
+    location.reload();
+  }, AUTO_LOCK_IDLE_MS);
+}
 
 function showToast(message, { undoAction = null, durationMs = 4500 } = {}) {
   const tray = document.getElementById('toast-tray');
@@ -192,12 +208,13 @@ function renderVtxoTreeSvg() {
     }
     lines += `<path d="M ${parentX} ${branchY + 17} C ${parentX} 144, ${lx} 144, ${lx} ${ly - 24}" fill="none" stroke="${isSel ? 'var(--accent-amber)' : isExited ? 'var(--safe-green)' : 'var(--border-strong)'}" stroke-width="${isSel ? 2.5 : 1.8}" ${isExited ? 'stroke-dasharray="4 3"' : ''}/>`;
 
-    const badge = isExited ? 'ON L1 · Safe' : tip > 0 ? `${daysLeft.toFixed(1)}d · Depth ${v.exitDepth}` : `Exp #${v.expiryHeight}`;
+    const safeVtxoId = escapeHtml(v.id);
+    const badge = isExited ? 'ON L1 · Safe' : tip > 0 ? `${daysLeft.toFixed(1)}d · Depth ${Number(v.exitDepth) || 0}` : `Exp #${Number(v.expiryHeight) || 0}`;
     nodes += `
-      <g class="tree-leaf-node" data-vtxo-id="${v.id}" style="cursor:pointer;">
+      <g class="tree-leaf-node" data-vtxo-id="${safeVtxoId}" style="cursor:pointer;">
         <rect x="${lx - 86}" y="${ly - 24}" width="172" height="50" rx="13" fill="var(--bg-canvas)" stroke="${isSel ? 'var(--accent-amber)' : 'var(--border-strong)'}" stroke-width="${isSel ? 2 : 1.2}"/>
-        <text x="${lx}" y="${ly - 4}" text-anchor="middle" fill="var(--ink-primary)" font-size="12.5" font-weight="650" font-family="var(--font-sans)">${formatAmount(v.amountSats, 'sats')}</text>
-        <text x="${lx}" y="${ly + 14}" text-anchor="middle" fill="var(--safe-green)" font-size="11.5" font-weight="600" font-family="var(--font-sans)">${badge}</text>
+        <text x="${lx}" y="${ly - 4}" text-anchor="middle" fill="var(--ink-primary)" font-size="12.5" font-weight="650" font-family="var(--font-sans)">${escapeHtml(formatAmount(v.amountSats, 'sats'))}</text>
+        <text x="${lx}" y="${ly + 14}" text-anchor="middle" fill="var(--safe-green)" font-size="11.5" font-weight="600" font-family="var(--font-sans)">${escapeHtml(badge)}</text>
       </g>
     `;
   });
@@ -307,19 +324,19 @@ function renderAll() {
         const title = `${m.subsystemName || 'Ark'} · ${m.subsystemKind || m.status}`;
         const created = m.createdAt ? new Date(m.createdAt).toLocaleString() : 'Recent';
         return `
-          <div class="activity-item" data-mov-id="${m.id}" role="button" tabindex="0">
+          <div class="activity-item" data-mov-id="${Number(m.id)}" role="button" tabindex="0">
             <div class="activity-left">
               <div class="activity-icon ${isPos ? 'in' : ''}">${isPos ? '&darr;' : '&uarr;'}</div>
               <div style="min-width:0;">
-                <div class="activity-title">${title}</div>
+                <div class="activity-title">${escapeHtml(title)}</div>
                 <div class="activity-meta">
                   <span class="rail-tag ${rail}">${rail.toUpperCase()}</span>
-                  <span>${created}</span>
+                  <span>${escapeHtml(created)}</span>
                 </div>
               </div>
             </div>
             <div class="activity-right">
-              <div class="activity-amount ${isPos ? 'positive' : ''}">${isPos ? '+' : ''}${formatAmount(delta, appState.unit === 'usd' ? 'sats' : appState.unit)}</div>
+              <div class="activity-amount ${isPos ? 'positive' : ''}">${isPos ? '+' : ''}${escapeHtml(formatAmount(delta, appState.unit === 'usd' ? 'sats' : appState.unit))}</div>
               <div class="activity-fiat">${(m.offchainFeeSats || 0).toLocaleString('en-US')} sats fee</div>
             </div>
           </div>
@@ -427,24 +444,25 @@ function renderCoins() {
       const blocksLeft = tip > 0 ? Math.max(0, v.expiryHeight - tip) : 0;
       const daysLeft = blocksLeft / BARK_CONSTANTS.BLOCKS_PER_DAY;
       const isSel = v.id === appState.selectedVtxoId;
+      const safeId = escapeHtml(v.id);
       return `
-        <div class="vtxo-row ${isSel ? 'selected' : ''}" data-select-vtxo="${v.id}">
+        <div class="vtxo-row ${isSel ? 'selected' : ''}" data-select-vtxo="${safeId}">
           <div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <strong>${formatAmount(v.amountSats, 'sats')}</strong>
-              <span class="rail-tag ark">${v.kind}</span>
-              <span class="rail-tag safe">${v.state?.type || 'spendable'}</span>
+              <strong>${escapeHtml(formatAmount(v.amountSats, 'sats'))}</strong>
+              <span class="rail-tag ark">${escapeHtml(v.kind)}</span>
+              <span class="rail-tag safe">${escapeHtml(v.state?.type || 'spendable')}</span>
             </div>
-            <div class="mono" style="color:var(--ink-muted);margin-top:3px;">${v.id.slice(0, 26)}... · Depth ${v.exitDepth} · ${v.exitTxWeightWu} WU</div>
+            <div class="mono" style="color:var(--ink-muted);margin-top:3px;">${escapeHtml(v.id.slice(0, 26))}... · Depth ${Number(v.exitDepth) || 0} · ${Number(v.exitTxWeightWu) || 0} WU</div>
           </div>
           <div class="meter-block">
             <div class="meter-labels">
-              <span>Expires #${v.expiryHeight.toLocaleString('en-US')}</span>
+              <span>Expires #${(Number(v.expiryHeight) || 0).toLocaleString('en-US')}</span>
               <span class="pill-status ok">${tip > 0 ? `${daysLeft.toFixed(1)}d left` : 'Active'}</span>
             </div>
             <div class="meter-track"><div class="meter-fill" style="width:${Math.min(100, Math.max(6, (blocksLeft / 4032) * 100))}%;"></div></div>
           </div>
-          <button class="btn btn-secondary btn-sm" data-refresh-one="${v.id}" type="button">Refresh</button>
+          <button class="btn btn-secondary btn-sm" data-refresh-one="${safeId}" type="button">Refresh</button>
         </div>
       `;
     })
@@ -457,7 +475,7 @@ function renderCoins() {
           <strong>${onchainBal.toLocaleString('en-US')} sats</strong>
           <span class="rail-tag safe">Real BDK Taproot L1 Exit Reserve</span>
         </div>
-        <div class="mono" style="color:var(--ink-muted);margin-top:3px;word-break:break-all;">${snap.onchainAddress || '—'}</div>
+        <div class="mono" style="color:var(--ink-muted);margin-top:3px;word-break:break-all;">${escapeHtml(snap.onchainAddress || '—')}</div>
       </div>
       <div style="font-size:12.5px;color:var(--ink-secondary);">Funds P2A CPFP emergency exit fee bumps or boards into Ark</div>
       <span class="pill-status ok">L1 Sovereign</span>
@@ -494,14 +512,14 @@ function openReceiptModal(movId) {
   document.getElementById('receipt-body').innerHTML = `
     <div style="display:flex;flex-direction:column;gap:10px;font-size:13px;">
       <div style="padding:14px;border-radius:14px;background:var(--bg-canvas);border:1px solid var(--border-hairline);text-align:center;">
-        <div style="color:var(--ink-secondary);">${m.subsystemName} (${m.subsystemKind})</div>
-        <div style="font-size:24px;font-weight:750;font-variant-numeric:tabular-nums;margin-top:2px;">${formatAmount(Math.abs(delta), 'sats')}</div>
+        <div style="color:var(--ink-secondary);">${escapeHtml(m.subsystemName)} (${escapeHtml(m.subsystemKind)})</div>
+        <div style="font-size:24px;font-weight:750;font-variant-numeric:tabular-nums;margin-top:2px;">${escapeHtml(formatAmount(Math.abs(delta), 'sats'))}</div>
       </div>
-      <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-hairline);"><span style="color:var(--ink-secondary);">Movement ID</span><span class="mono">#${m.id}</span></div>
-      <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-hairline);"><span style="color:var(--ink-secondary);">Status</span><strong>${m.status}</strong></div>
+      <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-hairline);"><span style="color:var(--ink-secondary);">Movement ID</span><span class="mono">#${Number(m.id)}</span></div>
+      <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-hairline);"><span style="color:var(--ink-secondary);">Status</span><strong>${escapeHtml(m.status)}</strong></div>
       <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-hairline);"><span style="color:var(--ink-secondary);">Offchain Fee</span><span class="mono">${(m.offchainFeeSats || 0).toLocaleString('en-US')} sats</span></div>
-      ${m.paymentHash ? `<div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border-hairline);"><span style="color:var(--ink-secondary);">Payment Hash</span><span class="mono" style="word-break:break-all;text-align:right;">${m.paymentHash}</span></div>` : ''}
-      <div style="display:flex;justify-content:space-between;padding:6px 0;"><span style="color:var(--ink-secondary);">Created</span><span>${m.createdAt}</span></div>
+      ${m.paymentHash ? `<div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border-hairline);"><span style="color:var(--ink-secondary);">Payment Hash</span><span class="mono" style="word-break:break-all;text-align:right;">${escapeHtml(m.paymentHash)}</span></div>` : ''}
+      <div style="display:flex;justify-content:space-between;padding:6px 0;"><span style="color:var(--ink-secondary);">Created</span><span>${escapeHtml(m.createdAt)}</span></div>
     </div>
   `;
   openModal('modal-receipt');
@@ -591,7 +609,14 @@ async function openLiveSession({ mnemonic, network, seedVerified = false, capsul
     mnemonic,
     autoRefreshStrategy: 'delegated',
   });
+  const wtToken = await deriveWatchtowerAuthToken(
+    appState.snapshot?.fingerprint,
+    appState.snapshot?.debugInfo?.vtxoXpub
+  );
+  watchtower.setAuthToken(wtToken);
+
   appState.unlocked = true;
+  resetIdleAutoLock();
   document.getElementById('vault-gate').classList.remove('open');
   gateStatus.textContent = '';
 
@@ -632,7 +657,7 @@ async function refreshReceiveQr() {
     qrBox.innerHTML = svg;
   } catch (err) {
     uriEl.textContent = appState.snapshot?.arkAddress || '';
-    qrBox.innerHTML = `<span style="font-size:12px;color:#b91c1c;padding:8px;text-align:center;">${err.message}</span>`;
+    qrBox.innerHTML = `<span style="font-size:12px;color:#b91c1c;padding:8px;text-align:center;">${escapeHtml(err.message)}</span>`;
   }
 }
 
@@ -661,7 +686,7 @@ async function evaluateSendForm() {
   const safety = scanDestinationSafety(dest);
   if (!safety.safe && appState.settings.homoglyphGuard) {
     fb.innerHTML = safety.warnings
-      .map((w) => `<div class="callout danger"><strong>Blocked: ${w.title}</strong><span>${w.detail}</span></div>`)
+      .map((w) => `<div class="callout danger"><strong>Blocked: ${escapeHtml(w.title)}</strong><span>${escapeHtml(w.detail)}</span></div>`)
       .join('');
     document.getElementById('send-rail-label').textContent = 'Blocked';
     document.getElementById('send-fee-label').textContent = '—';
@@ -687,13 +712,13 @@ async function evaluateSendForm() {
 
     if (!option || (option.errors && option.errors.length > 0)) {
       const errText = option?.errors?.map((e) => e.type || JSON.stringify(e)).join(', ') || 'No payable method found';
-      fb.innerHTML = `<div class="callout warn"><strong>Bark Payment Check</strong><span>${errText}</span></div>`;
+      fb.innerHTML = `<div class="callout warn"><strong>Bark Payment Check</strong><span>${escapeHtml(errText)}</span></div>`;
       btn.disabled = true;
       btnLabel.textContent = 'Destination not payable on this network';
       return;
     }
 
-    fb.innerHTML = `<div class="callout safe"><strong>Verified by Spoof Shield &amp; Bark WASM</strong><span>Valid ${methodType.toUpperCase()} destination on ${appState.network}.</span></div>`;
+    fb.innerHTML = `<div class="callout safe"><strong>Verified by Spoof Shield &amp; Bark WASM</strong><span>Valid ${escapeHtml(methodType.toUpperCase())} destination on ${escapeHtml(appState.network)}.</span></div>`;
 
     if (amountSat > 0) {
       try {
@@ -724,7 +749,7 @@ async function evaluateSendForm() {
         ? `Hold to Confirm Large Send (${amountSat.toLocaleString('en-US')} sats)`
         : `Send ${amountSat.toLocaleString('en-US')} sats via ${methodType.toUpperCase()}`;
   } catch (err) {
-    fb.innerHTML = `<div class="callout warn"><strong>Unrecognized Payment Request</strong><span>${err.message || 'Paste a valid Signet/Mainnet Ark, Lightning, or Bitcoin address.'}</span></div>`;
+    fb.innerHTML = `<div class="callout warn"><strong>Unrecognized Payment Request</strong><span>${escapeHtml(err.message || 'Paste a valid Signet/Mainnet Ark, Lightning, or Bitcoin address.')}</span></div>`;
     document.getElementById('send-rail-label').textContent = 'Invalid';
     document.getElementById('send-fee-label').textContent = '—';
     btn.disabled = true;
@@ -777,7 +802,7 @@ function renderSeedModal() {
   document.getElementById('btn-toggle-seed').textContent = 'Reveal Words';
   document.getElementById('seed-quiz-area').style.display = 'none';
   grid.innerHTML = words
-    .map((w, i) => `<div class="seed-word"><span class="seed-idx">${i + 1}.</span><span class="seed-text">${w}</span></div>`)
+    .map((w, i) => `<div class="seed-word"><span class="seed-idx">${i + 1}.</span><span class="seed-text">${escapeHtml(w)}</span></div>`)
     .join('');
 }
 
@@ -838,11 +863,13 @@ function bindEvents() {
   // Create New Real Wallet
   document.getElementById('btn-create-vault').addEventListener('click', async () => {
     const network = document.getElementById('create-network').value;
-    const pass = document.getElementById('create-passphrase').value;
+    const passEl = document.getElementById('create-passphrase');
+    const pass = passEl.value;
     const status = document.getElementById('gate-status');
     const btn = document.getElementById('btn-create-vault');
-    if (!pass || pass.length < 6) {
-      status.textContent = 'Choose a passphrase of at least 6 characters to encrypt your vault.';
+    const minLen = network === 'Bitcoin' ? 10 : 6;
+    if (!pass || pass.length < minLen) {
+      status.textContent = `Choose a passphrase of at least ${minLen} characters for ${network}.`;
       return;
     }
     btn.disabled = true;
@@ -850,6 +877,7 @@ function bindEvents() {
       status.textContent = 'Generating real BIP-39 seed via Bark WebAssembly...';
       const mnemonic = await createRealMnemonic();
       await saveEncryptedVault({ mnemonic, network, passphrase: pass, settings: appState.settings });
+      passEl.value = '';
       await openLiveSession({ mnemonic, network });
     } catch (err) {
       status.textContent = `Could not create wallet: ${err.message}`;
@@ -860,13 +888,15 @@ function bindEvents() {
 
   // Unlock Existing Encrypted Vault
   document.getElementById('btn-unlock-vault').addEventListener('click', async () => {
-    const pass = document.getElementById('unlock-passphrase').value;
+    const passEl = document.getElementById('unlock-passphrase');
+    const pass = passEl.value;
     const status = document.getElementById('gate-status');
     const btn = document.getElementById('btn-unlock-vault');
     btn.disabled = true;
     try {
       status.textContent = 'Decrypting IndexedDB vault...';
       const unlocked = await unlockEncryptedVault(pass);
+      passEl.value = '';
       await openLiveSession(unlocked);
     } catch (err) {
       status.textContent = err.message;
@@ -879,7 +909,9 @@ function bindEvents() {
   document.getElementById('btn-restore-vault').addEventListener('click', async () => {
     const network = document.getElementById('restore-network').value;
     const fileInput = document.getElementById('restore-capsule-file');
-    const pass = document.getElementById('restore-passphrase').value;
+    const passEl = document.getElementById('restore-passphrase');
+    const mnemEl = document.getElementById('restore-mnemonic');
+    const pass = passEl.value;
     const status = document.getElementById('gate-status');
     const btn = document.getElementById('btn-restore-vault');
 
@@ -889,7 +921,7 @@ function bindEvents() {
     }
     btn.disabled = true;
     try {
-      let mnemonic = document.getElementById('restore-mnemonic').value.trim();
+      let mnemonic = mnemEl.value.trim();
       let restoredNetwork = network;
 
       if (fileInput.files && fileInput.files[0]) {
@@ -904,6 +936,8 @@ function bindEvents() {
       if (!valid) throw new Error('Invalid BIP-39 recovery phrase.');
 
       await saveEncryptedVault({ mnemonic, network: restoredNetwork, passphrase: pass, seedVerified: true, settings: appState.settings });
+      passEl.value = '';
+      mnemEl.value = '';
       await openLiveSession({ mnemonic, network: restoredNetwork, seedVerified: true });
     } catch (err) {
       status.textContent = `Restore failed: ${err.message}`;
@@ -1198,32 +1232,35 @@ function bindEvents() {
     openModal('modal-capsule');
   });
   document.getElementById('btn-generate-capsule').addEventListener('click', async () => {
-    const pass = document.getElementById('capsule-passphrase').value;
-    const fb = document.getElementById('capsule-feedback');
-    try {
-      const bundle = await session.buildPresignedWatchtowerBundle();
-      const payload = {
-        mnemonic: appState.mnemonic,
-        network: appState.network,
-        fingerprint: bundle.fingerprint,
-        vtxoXpub: appState.snapshot?.debugInfo?.vtxoXpub,
-        encodedVtxos: bundle.encodedVtxos,
-        presignedExits: bundle.presignedExits,
-      };
-      const capsule = await encryptRecoveryCapsule(payload, pass);
-      const check = await decryptRecoveryCapsule(capsule, pass);
-      if (check.mnemonic !== appState.mnemonic) throw new Error('Verification mismatch');
+      const passEl = document.getElementById('capsule-passphrase');
+      const pass = passEl.value;
+      const fb = document.getElementById('capsule-feedback');
+      try {
+        const bundle = await session.buildPresignedWatchtowerBundle();
+        const payload = {
+          mnemonic: appState.mnemonic,
+          network: appState.network,
+          fingerprint: bundle.fingerprint,
+          vtxoXpub: appState.snapshot?.debugInfo?.vtxoXpub,
+          encodedVtxos: bundle.encodedVtxos,
+          presignedExits: bundle.presignedExits,
+        };
+        const minLen = appState.network === 'Bitcoin' ? 10 : 6;
+        const capsule = await encryptRecoveryCapsule(payload, pass, minLen);
+        const check = await decryptRecoveryCapsule(capsule, pass);
+        if (check.mnemonic !== appState.mnemonic) throw new Error('Verification mismatch');
+        passEl.value = '';
 
-      downloadJsonFile(`bark-recovery-capsule-${bundle.fingerprint}.barkvault`, capsule);
-      await syncWatchtower(capsule);
-      appState.capsuleExported = true;
-      await updateVaultMeta({ capsuleExported: true });
-      renderAll();
-      fb.innerHTML = `<div class="callout safe"><strong>AES-256-GCM Capsule Verified, Downloaded &amp; Synced</strong><span>Opaque ciphertext uploaded to Watchtower (zero private keys exposed).</span></div>`;
-      showToast('Zero-Loss Recovery Capsule encrypted, verified, and synced!');
-    } catch (err) {
-      fb.innerHTML = `<div class="callout danger"><strong>${err.message}</strong></div>`;
-    }
+        downloadJsonFile(`bark-recovery-capsule-${bundle.fingerprint}.barkvault`, capsule);
+        await syncWatchtower(capsule);
+        appState.capsuleExported = true;
+        await updateVaultMeta({ capsuleExported: true });
+        renderAll();
+        fb.innerHTML = `<div class="callout safe"><strong>AES-256-GCM Capsule Verified, Downloaded &amp; Synced</strong><span>Opaque ciphertext uploaded to Watchtower (zero private keys exposed).</span></div>`;
+        showToast('Zero-Loss Recovery Capsule encrypted, verified, and synced!');
+      } catch (err) {
+        fb.innerHTML = `<div class="callout danger"><strong>${escapeHtml(err.message)}</strong></div>`;
+      }
   });
 
   // Settings persistence
@@ -1261,6 +1298,9 @@ function bindEvents() {
 async function boot() {
   applyTheme();
   bindEvents();
+  ['pointerdown', 'keydown', 'touchstart'].forEach((evt) => {
+    window.addEventListener(evt, resetIdleAutoLock, { passive: true });
+  });
   const exists = await hasEncryptedVault();
   if (exists) {
     const meta = await getVaultMetadata();
