@@ -316,30 +316,38 @@ export class RealBarkSession {
     return this.wallet.estimatePaymentFee({ method, amountSats: Number(amountSats) });
   }
 
-  async sendPayment({ method, amountSats, comment }) {
-    if (!this.wallet) throw new Error('Wallet not open');
-    const args = { method, wait: true };
-    if (amountSats && amountSats > 0) args.amountSats = Number(amountSats);
-    if (comment) args.comment = comment;
-    return this.wallet.sendPayment(args);
+  sendPayment({ method, amountSats, comment }) {
+    return this._serialize(async () => {
+      if (!this.wallet) throw new Error('Wallet not open');
+      const args = { method, wait: true };
+      if (amountSats && amountSats > 0) args.amountSats = Number(amountSats);
+      if (comment) args.comment = comment;
+      return this.wallet.sendPayment(args);
+    });
   }
 
-  async refreshVtxos(vtxoIds = null) {
-    if (!this.wallet) throw new Error('Wallet not open');
-    if (vtxoIds && vtxoIds.length > 0) {
-      return this.wallet.refreshVtxosDelegated(vtxoIds);
-    }
-    return this.wallet.maintenanceRefresh();
+  refreshVtxos(vtxoIds = null) {
+    return this._serialize(async () => {
+      if (!this.wallet) throw new Error('Wallet not open');
+      if (vtxoIds && vtxoIds.length > 0) {
+        return this.wallet.refreshVtxosDelegated(vtxoIds);
+      }
+      return this.wallet.maintenanceRefresh();
+    });
   }
 
-  async offboardAllToCold(coldAddress) {
-    if (!this.wallet) throw new Error('Wallet not open');
-    return this.wallet.offboardAll(coldAddress.trim());
+  offboardAllToCold(coldAddress) {
+    return this._serialize(async () => {
+      if (!this.wallet) throw new Error('Wallet not open');
+      return this.wallet.offboardAll(coldAddress.trim());
+    });
   }
 
-  async boardFromOnchain(amountSats) {
-    if (!this.wallet) throw new Error('Wallet not open');
-    return this.wallet.boardAmount(Number(amountSats));
+  boardFromOnchain(amountSats) {
+    return this._serialize(async () => {
+      if (!this.wallet) throw new Error('Wallet not open');
+      return this.wallet.boardAmount(Number(amountSats));
+    });
   }
 
   async buildPresignedWatchtowerBundle() {
@@ -386,9 +394,11 @@ export class RealBarkSession {
     };
   }
 
-  async startRealEmergencyExit() {
-    if (!this.wallet) throw new Error('Wallet not open');
-    await this.wallet.startExitForEntireWallet();
-    return this.wallet.progressExits({});
+  startRealEmergencyExit() {
+    return this._serialize(async () => {
+      if (!this.wallet) throw new Error('Wallet not open');
+      await this.wallet.startExitForEntireWallet();
+      return this.wallet.progressExits({});
+    });
   }
 }

@@ -38,7 +38,7 @@ export function parseScannedPaymentPayload(rawText) {
     };
   }
 
-  // Handle BIP-21 / BIP-321 (`bitcoin:...`)
+  // Handle BIP-21 / BIP-321 (`bitcoin:...`) with strict duplicate/malformed amount & req-* checks (R4-06)
   if (/^bitcoin:/i.test(trimmed)) {
     const qIdx = trimmed.indexOf('?');
     let amountSats = null;
@@ -46,12 +46,28 @@ export function parseScannedPaymentPayload(rawText) {
 
     if (qIdx !== -1) {
       const params = new URLSearchParams(trimmed.slice(qIdx + 1));
-      const btcAmtRaw = params.get('amount');
-      if (btcAmtRaw !== null && /^\d+(\.\d{1,8})?$/.test(btcAmtRaw.trim())) {
-        const sats = Math.round(Number(btcAmtRaw.trim()) * 1e8);
-        if (Number.isSafeInteger(sats) && sats > 0 && sats <= BARK_CONSTANTS.MAX_SUPPLY_SATS) {
-          amountSats = sats;
+      for (const key of params.keys()) {
+        if (/^req-/i.test(key)) {
+          throw new Error(`Unsupported required BIP-21 parameter: ${key}`);
         }
+      }
+      const allAmounts = params.getAll('amount');
+      if (allAmounts.length > 1) {
+        throw new Error('QR payment URI contains conflicting duplicate amount parameters.');
+      }
+      if (allAmounts.length === 1) {
+        const amtStr = allAmounts[0].trim();
+        const match = /^(\d+)(?:\.(\d{1,8}))?$/.exec(amtStr);
+        if (!match) {
+          throw new Error('QR payment URI contains an invalid BTC amount format.');
+        }
+        const wholeBtc = BigInt(match[1]);
+        const fracSats = BigInt((match[2] || '').padEnd(8, '0'));
+        const totalSatsBig = wholeBtc * 100_000_000n + fracSats;
+        if (totalSatsBig <= 0n || totalSatsBig > BigInt(BARK_CONSTANTS.MAX_SUPPLY_SATS)) {
+          throw new Error('QR payment URI amount is out of valid Bitcoin range.');
+        }
+        amountSats = Number(totalSatsBig);
       }
       note = (params.get('message') || params.get('label') || '').trim().slice(0, 120);
     }

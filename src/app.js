@@ -107,7 +107,21 @@ let idleLockTimer = null;
 let sendEvalSeq = 0; // monotonic sequence ID to eliminate async parse races (F-03)
 let unlockFailCount = 0; // progressive client-side passphrase backoff (R2-07, R3-04)
 let transientSeedWords = null; // only populated while Seed Checkup modal is open, wiped on close (F-02)
-const pendingUndoTimers = new Set();
+const pendingUndoTimers = new Map(); // timer -> reservedSats (R4-05)
+let inFlightBroadcastSats = 0;
+
+function getReservedPendingSats() {
+  let sum = inFlightBroadcastSats;
+  for (const sats of pendingUndoTimers.values()) {
+    sum += Number(sats) || 0;
+  }
+  return sum;
+}
+
+function getAvailableSendableSats() {
+  const raw = Number(appState.snapshot?.balanceSummary?.spendableSats || 0);
+  return Math.max(0, raw - getReservedPendingSats());
+}
 
 function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -129,10 +143,11 @@ async function unlockWithBackoff(passphrase, onWaitMsg = null) {
 }
 
 function cancelAllPendingUndoTimers() {
-  for (const t of pendingUndoTimers) {
+  for (const t of pendingUndoTimers.keys()) {
     clearTimeout(t);
   }
   pendingUndoTimers.clear();
+  inFlightBroadcastSats = 0;
 }
 
 function clearPrintBackupSheet() {
@@ -1132,9 +1147,13 @@ async function evaluateSendForm() {
 
   const sendAllBtn = document.getElementById('btn-send-all');
   const spendableHint = document.getElementById('send-spendable-hint');
-  const currentSpendable = Number(appState.snapshot?.balanceSummary?.spendableSats || 0);
+  const currentSpendable = getAvailableSendableSats();
+  const reservedPending = getReservedPendingSats();
   if (spendableHint) {
-    spendableHint.textContent = `Available: ${currentSpendable.toLocaleString('en-US')} sats`;
+    spendableHint.textContent =
+      reservedPending > 0
+        ? `Available: ${currentSpendable.toLocaleString('en-US')} sats (${reservedPending.toLocaleString('en-US')} reserved)`
+        : `Available: ${currentSpendable.toLocaleString('en-US')} sats`;
   }
 
   appState.verifiedSendIntent = null;
@@ -1231,10 +1250,15 @@ async function evaluateSendForm() {
       document.getElementById('send-fee-label').textContent = 'Enter amount';
     }
 
-    const spendable = appState.snapshot?.balanceSummary?.spendableSats || 0;
+    const spendable = getAvailableSendableSats();
+    const pendingReserved = getReservedPendingSats();
     const insufficient = Boolean(parsedInputAmt && parsedInputAmt + estFee > spendable);
     if (insufficient) {
-      fb.innerHTML += `<div class="callout danger" style="margin-top:6px;"><strong>Insufficient Spendable Ark Balance</strong><span>Available: ${spendable.toLocaleString('en-US')} sats (your BDK L1 Exit Reserve stays protected).</span></div>`;
+      const reservedNote =
+        pendingReserved > 0
+          ? ` (${pendingReserved.toLocaleString('en-US')} sats reserved by pending sends)`
+          : ' (your BDK L1 Exit Reserve stays protected)';
+      fb.innerHTML += `<div class="callout danger" style="margin-top:6px;"><strong>Insufficient Spendable Ark Balance</strong><span>Available: ${spendable.toLocaleString('en-US')} sats${reservedNote}.</span></div>`;
     }
 
     const canSend = Boolean(parsedInputAmt && parsedInputAmt > 0 && !insufficient);
@@ -1272,6 +1296,13 @@ function executeSendPayment() {
   const intent = appState.verifiedSendIntent;
   if (!intent || intent.amountSat <= 0) return;
 
+  const reservedSats = intent.amountSat + (intent.feeSat || 0);
+  if (reservedSats > getAvailableSendableSats()) {
+    showToast('Insufficient available balance (pending payments are still reserved).');
+    evaluateSendForm();
+    return;
+  }
+
   const comment = document.getElementById('send-note').value.trim();
   appState.verifiedSendIntent = null;
   document.getElementById('btn-confirm-send').disabled = true;
@@ -1284,6 +1315,7 @@ function executeSendPayment() {
 
   const broadcastNow = async () => {
     if (!appState.unlocked) return;
+    inFlightBroadcastSats += reservedSats;
     try {
       showToast(`Broadcasting ${intent.amountSat.toLocaleString('en-US')} sats via ${intent.methodType.toUpperCase()}...`);
       await session.sendPayment({ method: intent.method, amountSats: intent.amountSat, comment });
@@ -1291,6 +1323,8 @@ function executeSendPayment() {
       showToast(`Sent ${intent.amountSat.toLocaleString('en-US')} sats cleanly!`);
     } catch (err) {
       showToast(`Payment error: ${err.message}`);
+    } finally {
+      inFlightBroadcastSats = Math.max(0, inFlightBroadcastSats - reservedSats);
     }
   };
 
@@ -1299,7 +1333,7 @@ function executeSendPayment() {
       pendingUndoTimers.delete(timer);
       broadcastNow();
     }, 5000);
-    pendingUndoTimers.add(timer);
+    pendingUndoTimers.set(timer, reservedSats);
     showToast(`Sending ${intent.amountSat.toLocaleString('en-US')} sats in 5s...`, {
       durationMs: 5000,
       undoAction: () => {
@@ -1586,9 +1620,14 @@ function bindEvents() {
       return;
     }
 
-    const spendable = Number(appState.snapshot?.balanceSummary?.spendableSats || 0);
+    const spendable = getAvailableSendableSats();
     if (!Number.isFinite(spendable) || spendable <= 0) {
-      showToast('No spendable Ark sats available to send.');
+      const reserved = getReservedPendingSats();
+      showToast(
+        reserved > 0
+          ? `All spendable sats (${reserved.toLocaleString('en-US')} sats) are reserved by pending sends.`
+          : 'No spendable Ark sats available to send.'
+      );
       return;
     }
 
@@ -2127,10 +2166,20 @@ function bindEvents() {
     document.getElementById('btn-confirm-wipe').disabled = e.target.value.trim() !== 'WIPE';
   });
   document.getElementById('btn-confirm-wipe').addEventListener('click', async () => {
+    const wipeBtn = document.getElementById('btn-confirm-wipe');
+    wipeBtn.disabled = true;
     cancelAllPendingUndoTimers();
     clearTransientSeedModal();
     await session.close();
-    await clearEncryptedVault();
+    const wipeRes = await clearEncryptedVault();
+    if (wipeRes?.blocked?.length > 0) {
+      showToast(
+        `Vault wiped, but ${wipeRes.blocked.join(', ')} is locked by another Keel tab. Close other Keel tabs and retry Wipe for complete removal.`,
+        { durationMs: 8000 }
+      );
+      wipeBtn.disabled = false;
+      return;
+    }
     try { localStorage.removeItem('keel_has_vault'); } catch { /* ignore */ }
     location.reload();
   });

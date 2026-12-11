@@ -107,21 +107,55 @@ export function validateVtxos(rawVtxos) {
   return cleaned;
 }
 
-/** Validate pre-signed waves & remaining exit txHex entries (F-05) */
+const MAX_WAVES = 32;
+const MAX_PACKAGES_PER_WAVE = 256;
+const MAX_TOTAL_PACKAGES = 1024;
+const MAX_IN_MEMPOOL_PER_WAVE = 256;
+const MAX_REMAINING_TXS = 512;
+const TXID_HEX_REGEX = /^[0-9a-fA-F]{64}$/;
+
+/** Validate pre-signed waves & remaining exit txHex/txid entries with strict DoS bounds (F-05, R4-02, R4-08) */
 export function validateExitPackages(presignedExits, remainingExits) {
   if (presignedExits !== null && presignedExits !== undefined) {
     if (typeof presignedExits !== 'object' || Array.isArray(presignedExits)) {
       throw new Error('Invalid presignedExits payload.');
     }
     if (Array.isArray(presignedExits.waves)) {
+      if (presignedExits.waves.length > MAX_WAVES) {
+        throw new Error(`Too many presigned exit waves (max ${MAX_WAVES}).`);
+      }
+      let totalPackages = 0;
       for (const wave of presignedExits.waves) {
         if (!wave || !Array.isArray(wave.packages)) throw new Error('Invalid presigned wave.');
+        if (wave.packages.length > MAX_PACKAGES_PER_WAVE) {
+          throw new Error(`Too many packages in presigned wave (max ${MAX_PACKAGES_PER_WAVE}).`);
+        }
+        totalPackages += wave.packages.length;
+        if (totalPackages > MAX_TOTAL_PACKAGES) {
+          throw new Error(`Total presigned packages exceed limit (max ${MAX_TOTAL_PACKAGES}).`);
+        }
         for (const pkg of wave.packages) {
+          if (pkg?.exit?.txid !== undefined && pkg.exit.txid !== null && !TXID_HEX_REGEX.test(String(pkg.exit.txid))) {
+            throw new Error('Invalid txid in presigned exit transaction.');
+          }
           if (pkg?.exit?.txHex && !isValidRawTxHex(pkg.exit.txHex)) {
             throw new Error('Invalid hex in presigned exit transaction.');
           }
+          if (pkg?.child?.txid !== undefined && pkg.child.txid !== null && !TXID_HEX_REGEX.test(String(pkg.child.txid))) {
+            throw new Error('Invalid txid in presigned CPFP child transaction.');
+          }
           if (pkg?.child?.txHex && !isValidRawTxHex(pkg.child.txHex)) {
             throw new Error('Invalid hex in presigned CPFP child transaction.');
+          }
+        }
+        if (wave.inMempool !== undefined) {
+          if (!Array.isArray(wave.inMempool) || wave.inMempool.length > MAX_IN_MEMPOOL_PER_WAVE) {
+            throw new Error(`Invalid wave.inMempool list (max ${MAX_IN_MEMPOOL_PER_WAVE}).`);
+          }
+          for (const tx of wave.inMempool) {
+            if (!tx || typeof tx !== 'object' || !TXID_HEX_REGEX.test(String(tx.txid || ''))) {
+              throw new Error('Invalid txid in wave.inMempool entry.');
+            }
           }
         }
       }
@@ -133,7 +167,13 @@ export function validateExitPackages(presignedExits, remainingExits) {
       throw new Error('Invalid remainingExits payload.');
     }
     if (Array.isArray(remainingExits.transactions)) {
+      if (remainingExits.transactions.length > MAX_REMAINING_TXS) {
+        throw new Error(`Too many remaining exit transactions (max ${MAX_REMAINING_TXS}).`);
+      }
       for (const tx of remainingExits.transactions) {
+        if (tx?.txid !== undefined && tx.txid !== null && !TXID_HEX_REGEX.test(String(tx.txid))) {
+          throw new Error('Invalid txid in remaining exit transaction.');
+        }
         if (tx?.txHex && !isValidRawTxHex(tx.txHex)) {
           throw new Error('Invalid hex in remaining exit transaction.');
         }
@@ -144,6 +184,22 @@ export function validateExitPackages(presignedExits, remainingExits) {
 
 function hashToken(token) {
   return crypto.createHash('sha256').update(String(token)).digest();
+}
+
+/** Derive the canonical vaultId bound to a bearer secret (matches client deriveVaultIdFromSecret — R4-01) */
+export function deriveExpectedVaultId(bearerToken) {
+  const digest = crypto.createHash('sha256').update(`keel-wt-vault-id-v2:${String(bearerToken)}`).digest('hex');
+  return `kv_${digest.slice(0, 32)}`;
+}
+
+/** Timing-safe check that the requested vaultId is cryptographically derived from the bearer secret */
+export function verifyVaultIdBinding(vaultId, bearerToken) {
+  if (typeof vaultId !== 'string' || !bearerToken) return false;
+  const expected = deriveExpectedVaultId(bearerToken);
+  const a = Buffer.from(vaultId, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 function extractMandatoryBearer(req) {
@@ -322,8 +378,9 @@ export function createWatchtowerServer({
     return headers;
   }
 
-  function sendJson(req, res, status, data) {
-    res.writeHead(status, buildHeaders(req));
+  function sendJson(req, res, status, data, extraHeaders = {}) {
+    if (res.writableEnded || res.destroyed) return;
+    res.writeHead(status, { ...buildHeaders(req), ...extraHeaders });
     res.end(JSON.stringify(data));
   }
 
@@ -338,9 +395,9 @@ export function createWatchtowerServer({
         totalBytes += chunk.length;
         if (totalBytes > MAX_BODY_BYTES) {
           aborted = true;
+          req.pause();
           const err = new Error('Payload exceeds 2 MB limit.');
           err.statusCode = 413;
-          req.destroy();
           reject(err);
           return;
         }
@@ -365,6 +422,19 @@ export function createWatchtowerServer({
     });
   }
 
+  const MAX_ESPLORA_CONCURRENCY = 6;
+  const BROADCAST_HISTORY_TTL_MS = 24 * 60 * 60_000;
+  const MAX_BROADCAST_HISTORY = 2000;
+
+  function pruneBroadcastedTxids(mapObj, now = Date.now()) {
+    if (!mapObj || typeof mapObj !== 'object') return {};
+    const entries = Object.entries(mapObj)
+      .filter(([, ts]) => Number.isFinite(ts) && now - ts < BROADCAST_HISTORY_TTL_MS)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, MAX_BROADCAST_HISTORY);
+    return Object.fromEntries(entries);
+  }
+
   async function fetchChainTip(esploraAddress) {
     const base = normalizeEsploraUrl(esploraAddress, extraAllowedEsplora);
     const res = await esploraFetchImpl(`${base}/blocks/tip/height`, {
@@ -379,7 +449,7 @@ export function createWatchtowerServer({
   }
 
   async function fetchTxConfirmed(esploraAddress, txid) {
-    if (!txid || !/^[0-9a-fA-F]{64}$/.test(txid)) return false;
+    if (!txid || !TXID_HEX_REGEX.test(txid)) return false;
     const base = normalizeEsploraUrl(esploraAddress, extraAllowedEsplora);
     try {
       const res = await esploraFetchImpl(`${base}/tx/${txid}/status`, {
@@ -393,21 +463,34 @@ export function createWatchtowerServer({
     }
   }
 
+  /** Check wave confirmation with bounded Esplora concurrency, txid dedup, and wave.inMempool coverage (R4-02, R4-08) */
   async function isWaveConfirmed(esploraAddress, wave) {
-    if (!wave || !Array.isArray(wave.packages) || wave.packages.length === 0) return true;
-    const txids = [];
-    for (const pkg of wave.packages) {
-      if (pkg.exit?.txid) txids.push(pkg.exit.txid);
+    const pkgs = Array.isArray(wave?.packages) ? wave.packages : [];
+    const inMempool = Array.isArray(wave?.inMempool) ? wave.inMempool : [];
+    if (!wave || (pkgs.length === 0 && inMempool.length === 0)) return true;
+
+    const txidSet = new Set();
+    for (const pkg of pkgs) {
+      if (pkg?.exit?.txid && TXID_HEX_REGEX.test(pkg.exit.txid)) txidSet.add(pkg.exit.txid);
     }
+    for (const tx of inMempool) {
+      if (tx?.txid && TXID_HEX_REGEX.test(tx.txid)) txidSet.add(tx.txid);
+    }
+    const txids = Array.from(txidSet);
     if (!txids.length) return false;
-    const statuses = await Promise.all(txids.map((id) => fetchTxConfirmed(esploraAddress, id)));
-    return statuses.every(Boolean);
+
+    for (let i = 0; i < txids.length; i += MAX_ESPLORA_CONCURRENCY) {
+      const batch = txids.slice(i, i + MAX_ESPLORA_CONCURRENCY);
+      const statuses = await Promise.all(batch.map((id) => fetchTxConfirmed(esploraAddress, id)));
+      if (!statuses.every(Boolean)) return false;
+    }
+    return true;
   }
 
   async function broadcastWaveWithDedup(vault, wave, fallbackTransactions = []) {
     const base = normalizeEsploraUrl(vault.esploraAddress, extraAllowedEsplora);
     const now = Date.now();
-    vault.broadcastedTxids = vault.broadcastedTxids || {};
+    vault.broadcastedTxids = pruneBroadcastedTxids(vault.broadcastedTxids, now);
     const results = [];
 
     if (wave && Array.isArray(wave.packages) && wave.packages.length > 0) {
@@ -572,6 +655,9 @@ export function createWatchtowerServer({
         if (!bearer) {
           return sendJson(req, res, 401, { error: 'Authorization Bearer token (>= 32 chars) is required.' });
         }
+        if (!verifyVaultIdBinding(vaultId, bearer)) {
+          return sendJson(req, res, 403, { error: 'Vault ID does not match bearer token derivation.' });
+        }
 
         const body = await readBody(req);
         if (containsForbiddenSecrets(body)) {
@@ -630,7 +716,7 @@ export function createWatchtowerServer({
             presignedExits: body.presignedExits !== undefined ? body.presignedExits : existing?.presignedExits || null,
             encryptedCapsule: validatedCapsule,
             currentWaveIndex: body.presignedExits !== undefined ? 0 : Number(existing?.currentWaveIndex || 0),
-            broadcastedTxids: existing?.broadcastedTxids || {},
+            broadcastedTxids: pruneBroadcastedTxids(existing?.broadcastedTxids),
             lastSyncedAt: new Date().toISOString(),
             lastKnownTip: Number.isSafeInteger(Number(body.tipHeight)) && Number(body.tipHeight) > 0
               ? Number(body.tipHeight)
@@ -660,6 +746,9 @@ export function createWatchtowerServer({
         const bearer = extractMandatoryBearer(req);
         if (!bearer) return sendJson(req, res, 401, { error: 'Authorization Bearer token required.' });
         const vaultId = checkMatch[1];
+        if (!verifyVaultIdBinding(vaultId, bearer)) {
+          return sendJson(req, res, 403, { error: 'Vault ID does not match bearer token derivation.' });
+        }
         const existing = readVault(vaultId);
         if (!existing) return sendJson(req, res, 404, { error: 'Vault not found.' });
         if (!verifyBearerHash(bearer, existing.authTokenHash)) {
@@ -677,7 +766,11 @@ export function createWatchtowerServer({
       if (req.method === 'GET' && capsuleMatch) {
         const bearer = extractMandatoryBearer(req);
         if (!bearer) return sendJson(req, res, 401, { error: 'Authorization Bearer token required.' });
-        const vault = readVault(capsuleMatch[1]);
+        const vaultId = capsuleMatch[1];
+        if (!verifyVaultIdBinding(vaultId, bearer)) {
+          return sendJson(req, res, 403, { error: 'Vault ID does not match bearer token derivation.' });
+        }
+        const vault = readVault(vaultId);
         if (!vault) {
           return sendJson(req, res, 404, { error: 'Vault not found.' });
         }
@@ -694,7 +787,11 @@ export function createWatchtowerServer({
       if (req.method === 'GET' && vaultMatch) {
         const bearer = extractMandatoryBearer(req);
         if (!bearer) return sendJson(req, res, 401, { error: 'Authorization Bearer token required.' });
-        const vault = readVault(vaultMatch[1]);
+        const vaultId = vaultMatch[1];
+        if (!verifyVaultIdBinding(vaultId, bearer)) {
+          return sendJson(req, res, 403, { error: 'Vault ID does not match bearer token derivation.' });
+        }
+        const vault = readVault(vaultId);
         if (!vault) return sendJson(req, res, 404, { error: 'Vault not registered yet.' });
         if (!verifyBearerHash(bearer, vault.authTokenHash)) {
           return sendJson(req, res, 403, { error: 'Unauthorized vault bearer token.' });
@@ -717,9 +814,13 @@ export function createWatchtowerServer({
 
       sendJson(req, res, 404, { error: 'Not found' });
     } catch (err) {
-      sendJson(req, res, err.statusCode || 500, { error: err.message });
+      const status = err.statusCode || 500;
+      sendJson(req, res, status, { error: err.message }, status === 413 ? { Connection: 'close' } : {});
     }
   });
+
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 20_000;
 
   let intervalHandle = null;
   let isSweepRunning = false;

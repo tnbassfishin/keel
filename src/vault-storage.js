@@ -26,18 +26,45 @@ const BARK_INDEXED_DBS = [
   'bark-zl-onchain-bitcoin',
 ];
 
+let cachedDbPromise = null;
+
 function openDb() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME);
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+  if (!cachedDbPromise) {
+    cachedDbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.createObjectStore(STORE_NAME);
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          try { db.close(); } catch { /* ignore */ }
+          cachedDbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        cachedDbPromise = null;
+        reject(req.error);
+      };
+    });
+  }
+  return cachedDbPromise;
+}
+
+export async function closeVaultDb() {
+  if (!cachedDbPromise) return;
+  const p = cachedDbPromise;
+  cachedDbPromise = null;
+  try {
+    const db = await p;
+    db.close();
+  } catch {
+    // ignore
+  }
 }
 
 async function idbGet(key) {
@@ -70,15 +97,26 @@ async function idbDelete(key) {
   });
 }
 
-function deleteDatabase(name) {
+function deleteDatabase(name, blockedGraceMs = 1500) {
   return new Promise((resolve) => {
+    let settled = false;
+    let blockedTimer = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (blockedTimer) clearTimeout(blockedTimer);
+      resolve(result);
+    };
     try {
       const req = indexedDB.deleteDatabase(name);
-      req.onsuccess = () => resolve();
-      req.onerror = () => resolve();
-      req.onblocked = () => resolve();
+      req.onsuccess = () => finish({ name, deleted: true, blocked: false });
+      req.onerror = () => finish({ name, deleted: false, blocked: false });
+      req.onblocked = () => {
+        // Give other contexts a brief window to close via onversionchange before reporting blocked (R4-04)
+        blockedTimer = setTimeout(() => finish({ name, deleted: false, blocked: true }), blockedGraceMs);
+      };
     } catch {
-      resolve();
+      finish({ name, deleted: false, blocked: false });
     }
   });
 }
@@ -146,11 +184,12 @@ export async function unlockEncryptedVault(passphrase) {
     throw new Error('Incorrect vault passphrase.');
   }
 
+  const hadExistingSecret = Boolean(decrypted.watchtowerSecret);
   let watchtowerSecret = decrypted.watchtowerSecret;
   const network = rec.network || decrypted.network || 'Signet';
 
-  // Best-effort seamless upgrade for legacy v1 vaults lacking a random secret or 600k KDF (R2-07)
-  if (!watchtowerSecret || rec.encryptedSeed.format !== 'keel-vault-v2') {
+  // Seamless upgrade for legacy v1 vaults lacking a random secret or 600k KDF (R2-07, R4-07)
+  if (!hadExistingSecret || rec.encryptedSeed.format !== 'keel-vault-v2') {
     watchtowerSecret = watchtowerSecret || generateWatchtowerSecret();
     try {
       const upgraded = await encryptRecoveryCapsule(
@@ -160,7 +199,11 @@ export async function unlockEncryptedVault(passphrase) {
       );
       await idbPut(VAULT_RECORD_KEY, { ...rec, encryptedSeed: upgraded });
     } catch (err) {
-      console.warn('Vault silent v2 upgrade deferred (storage error):', err);
+      // Never proceed with an unpersisted newly generated secret (would orphan Watchtower/contacts/exits)
+      if (!hadExistingSecret) {
+        throw new Error(`Could not persist upgraded vault credentials to IndexedDB: ${err?.message || 'storage error'}`);
+      }
+      console.warn('Vault silent v2 KDF upgrade deferred (storage error):', err);
     }
   }
 
@@ -174,18 +217,24 @@ export async function unlockEncryptedVault(passphrase) {
   };
 }
 
-/** Clear Bark/BDK IndexedDB stores, cached local exit snapshots, and encrypted contacts (R3-01, v1.1) */
+/** Clear Bark/BDK IndexedDB stores, cached local exit snapshots, and encrypted contacts (R3-01, R4-04, v1.1) */
 export async function clearBarkWasmDatabases() {
   await idbDelete(LOCAL_EXIT_KEY);
   await idbDelete('local_exit_snapshot'); // clean up any legacy plaintext snapshot
   await idbDelete(CONTACTS_KEY);
-  await Promise.all(BARK_INDEXED_DBS.map(deleteDatabase));
+  const results = await Promise.all(BARK_INDEXED_DBS.map((name) => deleteDatabase(name)));
+  return {
+    results,
+    blocked: results.filter((r) => r.blocked).map((r) => r.name),
+  };
 }
 
-/** Complete wipe: clears Keel vault, encrypted exit snapshots, contacts, and all Bark/BDK IndexedDB stores (F-10) */
+/** Complete wipe: clears Keel vault, encrypted exit snapshots, contacts, and all Bark/BDK IndexedDB stores (F-10, R4-04) */
 export async function clearEncryptedVault() {
   await idbDelete(VAULT_RECORD_KEY);
-  await clearBarkWasmDatabases();
+  const wasmClear = await clearBarkWasmDatabases();
+  await closeVaultDb();
+  return wasmClear;
 }
 
 /** Store pre-signed exit snapshot encrypted at rest with the non-extractable HKDF key (F-02, R2-06) */

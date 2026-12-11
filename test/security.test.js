@@ -20,6 +20,7 @@ import {
   parseStrictSatoshis,
   isValidOnchainAddressForNetwork,
   verifyBech32Address,
+  verifyBase58CheckAddress,
   matchSavedContacts,
   validateRemoteServiceUrl,
   formatAmount,
@@ -29,6 +30,8 @@ import {
   normalizeEsploraUrl,
   containsForbiddenSecrets,
   isValidRawTxHex,
+  deriveExpectedVaultId,
+  verifyVaultIdBinding,
 } from '../watchtower/server.js';
 import { WatchtowerClient, validateWatchtowerBaseUrl } from '../src/watchtower-client.js';
 import { parseScannedPaymentPayload, decodeQrFromImageFile } from '../src/qr-scanner.js';
@@ -293,30 +296,31 @@ describe('Hardened Zero-Trust Watchtower Server', () => {
 
   it('rejects plaintext mnemonics, SSRF URLs, bad VTXO heights, and bad txHex with HTTP 400 (F-05)', async () => {
     const token = generateWatchtowerSecret();
+    const vaultId = await deriveVaultIdFromSecret(token);
     const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
 
-    const secretRes = await fetch(`${baseUrl}/api/v1/vaults/kv_validate0001/sync`, {
+    const secretRes = await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/sync`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ mnemonic: 'abandon ability' }),
     });
     assert.equal(secretRes.status, 400);
 
-    const ssrfRes = await fetch(`${baseUrl}/api/v1/vaults/kv_validate0001/sync`, {
+    const ssrfRes = await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/sync`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ esploraAddress: 'http://127.0.0.1:6379' }),
     });
     assert.equal(ssrfRes.status, 400);
 
-    const badExpiryRes = await fetch(`${baseUrl}/api/v1/vaults/kv_validate0001/sync`, {
+    const badExpiryRes = await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/sync`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ vtxos: [{ id: 'v1', amountSats: 5000, expiryHeight: -10 }] }),
     });
     assert.equal(badExpiryRes.status, 400);
 
-    const badTxHexRes = await fetch(`${baseUrl}/api/v1/vaults/kv_validate0001/sync`, {
+    const badTxHexRes = await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/sync`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -476,9 +480,11 @@ describe('Hardened Zero-Trust Watchtower Server', () => {
     try {
       const t1 = generateWatchtowerSecret();
       const t2 = generateWatchtowerSecret();
+      const v1 = await deriveVaultIdFromSecret(t1);
+      const v2 = await deriveVaultIdFromSecret(t2);
 
       // Missing registration key -> 403
-      const noReg = await fetch(`${capUrl}/api/v1/vaults/kv_capvault0001/sync`, {
+      const noReg = await fetch(`${capUrl}/api/v1/vaults/${v1}/sync`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t1}` },
         body: JSON.stringify({ vtxos: [] }),
@@ -486,7 +492,7 @@ describe('Hardened Zero-Trust Watchtower Server', () => {
       assert.equal(noReg.status, 403);
 
       // Valid registration key -> 200
-      const okReg = await fetch(`${capUrl}/api/v1/vaults/kv_capvault0001/sync`, {
+      const okReg = await fetch(`${capUrl}/api/v1/vaults/${v1}/sync`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -499,7 +505,7 @@ describe('Hardened Zero-Trust Watchtower Server', () => {
       assert.equal(okReg.status, 200);
 
       // Second vault exceeds maxVaults: 1 -> 507
-      const overCap = await fetch(`${capUrl}/api/v1/vaults/kv_capvault0002/sync`, {
+      const overCap = await fetch(`${capUrl}/api/v1/vaults/${v2}/sync`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -679,7 +685,7 @@ describe('Second-Pass Security Audit Regressions (R2-01..R2-08)', () => {
     assert.ok(swSrc.includes(EXPECTED_WASM_SHA256.slice(0, 12)));
 
     // R2-07: unlockEncryptedVault isolates decrypt catch from non-fatal v2 upgrade write
-    assert.ok(vaultSrc.includes('Vault silent v2 upgrade deferred'));
+    assert.ok(vaultSrc.includes('Vault silent v2 KDF upgrade deferred'));
   });
 });
 
@@ -860,6 +866,362 @@ describe('Keel v1.1 — Multi-Currency, Encrypted Contacts, Custom Servers & Pap
     assert.ok(appSrc.includes('clearPrintBackupSheet();'));
   });
 });
+
+describe('Fourth-Pass Security Audit Regressions (R4-01..R4-08)', () => {
+  it('binds Watchtower vaultId cryptographically to the bearer token to prevent TOFU pre-squatting (R4-01)', async () => {
+    const victimToken = generateWatchtowerSecret();
+    const attackerToken = generateWatchtowerSecret();
+    const victimVaultId = await deriveVaultIdFromSecret(victimToken);
+
+    assert.equal(deriveExpectedVaultId(victimToken), victimVaultId);
+    assert.equal(verifyVaultIdBinding(victimVaultId, victimToken), true);
+    assert.equal(verifyVaultIdBinding(victimVaultId, attackerToken), false);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keel-r4-auth-'));
+    const srv = createWatchtowerServer({ dataDir: dir, enableBackgroundLoop: false });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      // Attacker knowing victim's printed vaultId tries to pre-register or probe it -> 403
+      const squatSync = await fetch(`${url}/api/v1/vaults/${victimVaultId}/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${attackerToken}` },
+        body: JSON.stringify({ vtxos: [] }),
+      });
+      assert.equal(squatSync.status, 403);
+
+      const squatGet = await fetch(`${url}/api/v1/vaults/${victimVaultId}`, {
+        headers: { Authorization: `Bearer ${attackerToken}` },
+      });
+      assert.equal(squatGet.status, 403);
+
+      const squatCap = await fetch(`${url}/api/v1/vaults/${victimVaultId}/capsule`, {
+        headers: { Authorization: `Bearer ${attackerToken}` },
+      });
+      assert.equal(squatCap.status, 403);
+
+      const squatCheck = await fetch(`${url}/api/v1/vaults/${victimVaultId}/check`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${attackerToken}` },
+        body: JSON.stringify({ dryRun: true }),
+      });
+      assert.equal(squatCheck.status, 403);
+
+      // Legitimate owner can still sync cleanly afterward
+      const ownerSync = await fetch(`${url}/api/v1/vaults/${victimVaultId}/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${victimToken}` },
+        body: JSON.stringify({ network: 'Signet', vtxos: [] }),
+      });
+      assert.equal(ownerSync.status, 200);
+    } finally {
+      await new Promise((r) => srv.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('bounds Watchtower wave/package counts and caps Esplora confirmation fan-out concurrency (R4-02)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keel-r4-dos-'));
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let statusCalls = 0;
+
+    const srv = createWatchtowerServer({
+      dataDir: dir,
+      enableBackgroundLoop: false,
+      esploraFetchImpl: async (reqUrl) => {
+        const u = String(reqUrl);
+        if (u.endsWith('/blocks/tip/height')) return new Response('200050', { status: 200 });
+        if (u.includes('/tx/') && u.endsWith('/status')) {
+          statusCalls += 1;
+          inFlight += 1;
+          peakInFlight = Math.max(peakInFlight, inFlight);
+          await new Promise((r) => setTimeout(r, 15));
+          inFlight -= 1;
+          return new Response(JSON.stringify({ confirmed: true }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const token = generateWatchtowerSecret();
+      const vaultId = await deriveVaultIdFromSecret(token);
+      const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+      // > 32 waves rejected with 400
+      const tooManyWaves = Array.from({ length: 33 }, (_, i) => ({ wave: i, packages: [] }));
+      const waveRes = await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ presignedExits: { waves: tooManyWaves } }),
+      });
+      assert.equal(waveRes.status, 400);
+
+      // > 256 packages in one wave rejected with 400
+      const tooManyPkgs = Array.from({ length: 257 }, (_, i) => ({
+        vtxoId: `v_${i}`,
+        exit: { txid: VALID_TXID_WAVE0, txHex: VALID_TX_HEX_WAVE0 },
+      }));
+      const pkgRes = await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ presignedExits: { waves: [{ wave: 0, packages: tooManyPkgs }] } }),
+      });
+      assert.equal(pkgRes.status, 400);
+
+      // 20 unique txids + 5 duplicates -> deduplicated to 20 lookups and peak concurrency <= 6
+      const uniqueTxids = Array.from({ length: 20 }, (_, i) => i.toString(16).padStart(64, 'a'));
+      const pkgs = [
+        ...uniqueTxids.map((txid, i) => ({ vtxoId: `v_${i}`, exit: { txid, txHex: VALID_TX_HEX_WAVE0 } })),
+        ...uniqueTxids.slice(0, 5).map((txid, i) => ({ vtxoId: `dup_${i}`, exit: { txid, txHex: VALID_TX_HEX_WAVE0 } })),
+      ];
+      const okSync = await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          network: 'Signet',
+          esploraAddress: 'https://esplora.signet.2nd.dev',
+          vtxos: [{ id: 'v_0', amountSats: 20000, expiryHeight: 200100 }],
+          presignedExits: { waves: [{ wave: 0, packages: pkgs }] },
+        }),
+      });
+      assert.equal(okSync.status, 200);
+
+      const chk = await fetch(`${url}/api/v1/vaults/${vaultId}/check`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ dryRun: false }),
+      });
+      assert.equal(chk.status, 200);
+      assert.equal(statusCalls, 20, 'duplicate txids in a wave must be deduplicated');
+      assert.ok(peakInFlight <= 6, `expected peak Esplora concurrency <= 6, got ${peakInFlight}`);
+    } finally {
+      await new Promise((r) => srv.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects unassigned SegWit v2+ addresses and verifies Base58Check double-SHA256 checksums (R4-03)', () => {
+    // Helper to build a valid-checksum Bech32m address for any witness version
+    const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+    const polymod = (vals) => {
+      const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+      let chk = 1;
+      for (const v of vals) {
+        const top = chk >> 25;
+        chk = ((chk & 0x1ffffff) << 5) ^ v;
+        for (let i = 0; i < 5; i++) if ((top >> i) & 1) chk ^= GEN[i];
+      }
+      return chk;
+    };
+    const hrpExpand = (hrp) => [
+      ...[...hrp].map((c) => c.charCodeAt(0) >> 5),
+      0,
+      ...[...hrp].map((c) => c.charCodeAt(0) & 31),
+    ];
+    const encodeBech32m = (hrp, witVer, progBytes) => {
+      const words = [witVer];
+      let acc = 0;
+      let bits = 0;
+      for (const b of progBytes) {
+        acc = (acc << 8) | b;
+        bits += 8;
+        while (bits >= 5) {
+          bits -= 5;
+          words.push((acc >> bits) & 31);
+        }
+      }
+      if (bits > 0) words.push((acc << (5 - bits)) & 31);
+      const pm = polymod([...hrpExpand(hrp), ...words, 0, 0, 0, 0, 0, 0]) ^ 0x2bc830a3;
+      const checksum = Array.from({ length: 6 }, (_, i) => (pm >> (5 * (5 - i))) & 31);
+      return `${hrp}1${[...words, ...checksum].map((d) => CHARSET[d]).join('')}`;
+    };
+
+    const segwitV2Mainnet = encodeBech32m('bc', 2, new Uint8Array(32).fill(0x42));
+    const segwitV2Signet = encodeBech32m('tb', 2, new Uint8Array(32).fill(0x42));
+    assert.equal(verifyBech32Address(segwitV2Mainnet, 'bc'), false, 'must reject unassigned SegWit v2 mainnet');
+    assert.equal(verifyBech32Address(segwitV2Signet, 'tb'), false, 'must reject unassigned SegWit v2 signet');
+    assert.equal(isValidOnchainAddressForNetwork(segwitV2Mainnet, 'Bitcoin'), false);
+    assert.equal(isValidOnchainAddressForNetwork(segwitV2Signet, 'Signet'), false);
+
+    // Valid Base58Check Mainnet P2PKH & P2SH
+    assert.equal(verifyBase58CheckAddress('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa', [0x00, 0x05]), true);
+    assert.equal(verifyBase58CheckAddress('3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy', [0x00, 0x05]), true);
+    assert.equal(isValidOnchainAddressForNetwork('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa', 'Bitcoin'), true);
+    assert.equal(isValidOnchainAddressForNetwork('3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy', 'Bitcoin'), true);
+
+    // 1-char mutated Base58Check checksum MUST fail
+    assert.equal(verifyBase58CheckAddress('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb', [0x00, 0x05]), false);
+    assert.equal(isValidOnchainAddressForNetwork('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb', 'Bitcoin'), false);
+
+    // Cross-network Base58Check version bytes MUST fail
+    assert.equal(isValidOnchainAddressForNetwork('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa', 'Signet'), false);
+    assert.equal(isValidOnchainAddressForNetwork('mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn', 'Signet'), true);
+    assert.equal(isValidOnchainAddressForNetwork('2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc', 'Signet'), true);
+    assert.equal(isValidOnchainAddressForNetwork('mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn', 'Bitcoin'), false);
+  });
+
+  it('enforces exact BigInt BIP-21/321 amount parsing and rejects req-* and duplicate amount params (R4-06)', () => {
+    // Exact decimal conversion with zero IEEE-754 float drift
+    assert.equal(
+      parseScannedPaymentPayload('bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.00029').amountSats,
+      29000
+    );
+    assert.equal(
+      parseScannedPaymentPayload('bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.00000001').amountSats,
+      1
+    );
+    assert.equal(
+      parseScannedPaymentPayload('bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=19.99999999').amountSats,
+      1999999999
+    );
+
+    // Duplicate ?amount= must throw
+    assert.throws(
+      () => parseScannedPaymentPayload('bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.001&amount=0.5'),
+      /duplicate/i
+    );
+
+    // Unknown req-* parameter must throw per BIP-21
+    assert.throws(
+      () => parseScannedPaymentPayload('bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?req-foo=bar'),
+      /unsupported required/i
+    );
+
+    // Scientific notation, >8 decimal places, or >21M BTC must throw
+    assert.throws(
+      () => parseScannedPaymentPayload('bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=1e-5'),
+      /invalid/i
+    );
+    assert.throws(
+      () => parseScannedPaymentPayload('bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.000000001'),
+      /invalid/i
+    );
+    assert.throws(
+      () => parseScannedPaymentPayload('bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=21000001'),
+      /out of valid Bitcoin range/i
+    );
+  });
+
+  it('tracks wave.inMempool confirmations before advancing waves and returns clean HTTP 413 JSON (R4-08)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keel-r4-wave-'));
+    const confirmed = new Set();
+    const broadcasts = [];
+    const IN_MEMPOOL_TXID = '3'.repeat(64);
+
+    const srv = createWatchtowerServer({
+      dataDir: dir,
+      enableBackgroundLoop: false,
+      esploraFetchImpl: async (reqUrl, opts = {}) => {
+        const u = String(reqUrl);
+        if (u.endsWith('/blocks/tip/height')) return new Response('200050', { status: 200 });
+        if (u.includes('/tx/') && u.endsWith('/status')) {
+          const txid = u.split('/tx/')[1].split('/status')[0];
+          return new Response(JSON.stringify({ confirmed: confirmed.has(txid) }), { status: 200 });
+        }
+        if (u.endsWith('/txs/package')) {
+          broadcasts.push(JSON.parse(opts.body));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const token = generateWatchtowerSecret();
+      const vaultId = await deriveVaultIdFromSecret(token);
+      const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+      // Wave 0 has an inMempool tx alongside its package
+      await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          network: 'Signet',
+          esploraAddress: 'https://esplora.signet.2nd.dev',
+          triggerLeadBlocks: 144,
+          vtxos: [{ id: 'v1', amountSats: 25000, expiryHeight: 200100 }],
+          presignedExits: {
+            waves: [
+              {
+                wave: 0,
+                inMempool: [{ txid: IN_MEMPOOL_TXID }],
+                packages: [{ vtxoId: 'v1', exit: { txid: VALID_TXID_WAVE0, txHex: VALID_TX_HEX_WAVE0 } }],
+              },
+              {
+                wave: 1,
+                packages: [{ vtxoId: 'v1', exit: { txid: VALID_TXID_WAVE1, txHex: VALID_TX_HEX_WAVE1 } }],
+              },
+            ],
+          },
+        }),
+      });
+
+      // Confirm package tx ONLY (inMempool tx still unconfirmed) -> must NOT advance to Wave 1
+      confirmed.add(VALID_TXID_WAVE0);
+      const chk1 = await (
+        await fetch(`${url}/api/v1/vaults/${vaultId}/check`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ dryRun: false }),
+        })
+      ).json();
+      assert.equal(chk1.currentWaveIndex, 0, 'Wave 0 must wait for wave.inMempool confirmation before advancing');
+
+      // Now confirm inMempool tx -> advances to Wave 1 and broadcasts Wave 1
+      confirmed.add(IN_MEMPOOL_TXID);
+      const chk2 = await (
+        await fetch(`${url}/api/v1/vaults/${vaultId}/check`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ dryRun: false }),
+        })
+      ).json();
+      assert.equal(chk2.currentWaveIndex, 1);
+      assert.ok(broadcasts.some((b) => b[0] === VALID_TX_HEX_WAVE1));
+
+      // Oversized body (>2 MB) returns clean HTTP 413 JSON response without abrupt reset
+      const bigRes = await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ pad: 'x'.repeat(2_200_000) }),
+      });
+      assert.equal(bigRes.status, 413);
+      const bigJson = await bigRes.json();
+      assert.match(bigJson.error || '', /exceeds 2 MB/i);
+    } finally {
+      await new Promise((r) => srv.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('guards IndexedDB lifecycle, fail-closed v1 upgrade, WASM send serialization, and pending spend reservations (R4-04, R4-05, R4-07)', () => {
+    const storageSrc = fs.readFileSync(path.resolve('src/vault-storage.js'), 'utf8');
+    assert.ok(storageSrc.includes('let cachedDbPromise = null;'), 'vault-storage must reuse a singleton IndexedDB handle');
+    assert.ok(storageSrc.includes('db.onversionchange'), 'vault-storage must auto-close on versionchange');
+    assert.ok(storageSrc.includes('req.onblocked'), 'deleteDatabase must detect and report onblocked');
+    assert.ok(storageSrc.includes('if (!hadExistingSecret)'), 'legacy v1 upgrade must fail closed if new secret cannot persist');
+
+    const engineSrc = fs.readFileSync(path.resolve('src/bark-wasm-engine.js'), 'utf8');
+    assert.ok(engineSrc.includes('sendPayment({ method, amountSats, comment }) {\n    return this._serialize('));
+    assert.ok(engineSrc.includes('offboardAllToCold(coldAddress) {\n    return this._serialize('));
+    assert.ok(engineSrc.includes('refreshVtxos(vtxoIds = null) {\n    return this._serialize('));
+    assert.ok(engineSrc.includes('boardFromOnchain(amountSats) {\n    return this._serialize('));
+    assert.ok(engineSrc.includes('startRealEmergencyExit() {\n    return this._serialize('));
+
+    const appSrc = fs.readFileSync(path.resolve('src/app.js'), 'utf8');
+    assert.ok(appSrc.includes('getAvailableSendableSats()'), 'send form and Send All must deduct reserved pending/in-flight sats');
+    assert.ok(appSrc.includes('inFlightBroadcastSats += reservedSats'), 'in-flight sends must reserve balance until refreshed');
+    assert.ok(appSrc.includes('wipeRes?.blocked?.length > 0'), 'wipe handler must warn if IndexedDB deletion is blocked');
+  });
+});
+
 
 
 
