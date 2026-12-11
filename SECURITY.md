@@ -2,7 +2,7 @@
 
 ## Architecture & Threat Model
 
-Bark Zero-Loss Wallet is designed around strict client-side self-custody:
+**Keel** (built on `@secondts/bark`) is designed around strict client-side self-custody:
 
 - **Keys stay in the browser:** BIP-39 mnemonics are generated inside `@secondts/bark` WebAssembly and stored in IndexedDB encrypted with **PBKDF2-SHA256 (210,000 iterations) + AES-256-GCM**—never in plaintext `localStorage`.
 - **Inactivity Auto-Lock:** Unlocked sessions automatically close and wipe in-memory secrets after 15 minutes of inactivity.

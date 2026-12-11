@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: bark-zero-trust-watchtower
+    name: keel-watchtower
     runtime: node
     plan: free
     buildCommand: "true"

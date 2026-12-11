@@ -370,7 +370,7 @@ export function createWatchtowerServer({
         const totalVtxos = vaultList.reduce((sum, v) => sum + (v.vtxos?.length || 0), 0);
         return sendJson(req, res, 200, {
           status: 'online',
-          service: 'bark-zero-trust-watchtower',
+          service: 'keel-zero-trust-watchtower',
           zeroCustodyProof: 'Stores only pre-signed exit txs and opaque AES-256-GCM ciphertexts. Zero private keys.',
           watchedVaults: vaultList.length,
           watchedVtxos: totalVtxos,

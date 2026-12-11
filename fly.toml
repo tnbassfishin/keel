@@ -1,4 +1,4 @@
-app = "bark-zero-trust-watchtower"
+app = "keel-watchtower"
 primary_region = "iad"
 
 [build]

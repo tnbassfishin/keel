@@ -259,7 +259,7 @@ function renderAll() {
   const tip = snap.tipHeight || 0;
 
   // Sidebar & Header
-  document.getElementById('sidebar-network-label').textContent = `Live ${snap.network} WASM`;
+  document.getElementById('sidebar-network-label').textContent = `Built on Bark · ${snap.network}`;
   document.getElementById('hero-network-badge').textContent = snap.network.toUpperCase();
   document.getElementById('nav-safety-badge').textContent = `${passed}/${total}`;
   document.getElementById('nav-safety-badge').className = `nav-badge ${passed < total ? 'warn' : ''}`;
@@ -634,7 +634,7 @@ async function openLiveSession({ mnemonic, network, seedVerified = false, capsul
     }
   }, 20000);
 
-  showToast(`Connected live to Bark ${network}!`);
+  showToast(`Keel connected live on Bitcoin ${network}!`);
 }
 
 /** Real BIP-321 Scannable QR Receive */
@@ -1174,8 +1174,8 @@ function bindEvents() {
   const downloadRealExitKit = async () => {
     try {
       const bundle = await session.buildPresignedWatchtowerBundle();
-      downloadJsonFile(`bark-presigned-exit-kit-${bundle.network.toLowerCase()}-${bundle.fingerprint}.json`, bundle);
-      showToast('Downloaded real Bark pre-signed emergency exit kit.');
+      downloadJsonFile(`keel-presigned-exit-kit-${bundle.network.toLowerCase()}-${bundle.fingerprint}.json`, bundle);
+      showToast('Downloaded Keel pre-signed emergency exit kit.');
     } catch (err) {
       showToast(`Export error: ${err.message}`);
     }
@@ -1251,7 +1251,7 @@ function bindEvents() {
         if (check.mnemonic !== appState.mnemonic) throw new Error('Verification mismatch');
         passEl.value = '';
 
-        downloadJsonFile(`bark-recovery-capsule-${bundle.fingerprint}.barkvault`, capsule);
+        downloadJsonFile(`keel-recovery-capsule-${bundle.fingerprint}.keelvault`, capsule);
         await syncWatchtower(capsule);
         appState.capsuleExported = true;
         await updateVaultMeta({ capsuleExported: true });

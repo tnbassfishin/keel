@@ -1,4 +1,4 @@
-name: Deploy Bark Wallet to GitHub Pages
+name: Deploy Keel Wallet to GitHub Pages
 
 on:
   push:
