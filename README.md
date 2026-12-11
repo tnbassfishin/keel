@@ -12,37 +12,40 @@
 <p align="center">
   <a href="https://tnbassfishin.github.io/keel/"><strong>Open Live Signet / Mainnet PWA &nearr;</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/tnbassfishin/keel/releases/tag/v1.2.0">v1.2.0 Release</a>
+  <a href="https://github.com/tnbassfishin/keel/releases/tag/v1.3.0">v1.3.0 Release</a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://github.com/tnbassfishin/keel/actions/workflows/ci.yml">CI Status</a>
   &nbsp;&middot;&nbsp;
   <a href="./SECURITY.md">Security Policy</a>
   &nbsp;&middot;&nbsp;
   <a href="./LICENSE">MIT License</a>
 </p>
 
+<p align="center">
+  <img src="./docs/screenshots/keel-v1.3-desktop.png" alt="Keel v1.3.0 Desktop — Warm Paper Naval Chronometer Dashboard" width="100%" />
+</p>
+
+<p align="center">
+  <img src="./docs/screenshots/keel-v1.3-mobile-dark.png" alt="Keel v1.3.0 Mobile — Dark Obsidian with Send · Scan · Receive and Unsinkable Checklist" width="44%" />
+  &nbsp;&nbsp;&nbsp;
+  <img src="./docs/screenshots/keel-v1.3-fiat-send.png" alt="Keel v1.3.0 Mobile — Live USD/Fiat to Sats Send Modal" width="44%" />
+</p>
+
 ---
 
 ## Why Keel?
 
-A ship's **keel** makes it self-righting and impossible to capsize. **Keel** applies the same engineering to self-custodial Bitcoin on the **Ark** protocol (`@secondts/bark` WebAssembly), designed as a **Naval Chronometer & Archival Ledger** with zero Cloudflare dependencies:
+A ship's **keel** makes it self-righting and impossible to capsize. **Keel (`v1.3.0`)** applies the same engineering to self-custodial Bitcoin on the **Ark** protocol (`@secondts/bark` WebAssembly), designed as a **Naval Chronometer & Archival Ledger** with **5 completed security audit passes** and **zero Cloudflare dependencies**:
 
 - **Real Bitcoin Signet & Mainnet in the Browser:** Runs Second's Rust/WASM Bark SDK (`@secondts/bark` v0.29.0) directly in your browser with IndexedDB persistence—verified against a pinned SHA-256 checksum at both build time and runtime, connecting live to `ark.signet.2nd.dev` (Signet), `ark.second.tech` (Mainnet), or your own **custom HTTPS / localhost Ark & Esplora endpoints**.
-- **Hardened Key Vault, Biometric Passkey PRF Unlock & Printable Swiss Backup Sheet (`src/vault-storage.js`, `src/passkey-unlock.js`):** Real BIP-39 mnemonic generated inside WebAssembly and encrypted at rest with **`keel-vault-v2` (PBKDF2-SHA256 600,000 iterations + AES-256-GCM + AAD header binding)**. Supports local **Face ID / Touch ID / Windows Hello unlock** via hardware-backed WebAuthn PRF (AES-256-GCM wrapped passphrase, never plaintext), plus a `@media print` **Swiss Paper Recovery Sheet** that auto-wipes from DOM after printing.
-- **Dual Ark + BDK L1 Exit Reserve (`Wallet.openWithOnchain`):** Opens both your instant Ark wallet and a real Taproot BDK on-chain wallet (with cached address persistence to prevent BIP-86 gap exhaustion) dedicated to funding unilateral P2A CPFP exits.
-- **Unified BIP-321 QR Receive & Camera/Image QR Scanner:** Generates live unified BIP-321 QR codes (Ark + optional BOLT11 Lightning + Taproot L1) and scans Bitcoin/Ark/Lightning QR codes via mobile/desktop camera or uploaded image (`src/qr-scanner.js`) with exact `BigInt` decimal parsing.
-- **Encrypted Contact Book & Look-Alike Spoof Guard:** Saves trusted Ark & Lightning addresses encrypted at rest in IndexedDB (HKDF-SHA256 AES-256-GCM), adds 1-tap contact chips to the Send modal, and warns when an entered Lightning Address closely resembles a saved contact.
-- **Encrypted Local Guardian + Optional 24/7 Zero-Trust Watchtower & Alerts:** Automatically caches pre-signed emergency exit kits encrypted in IndexedDB with zero server required—and optionally connects over HTTPS to your own 24/7 Watchtower (`watchtower/server.js`) with cryptographic `vaultId` ↔ bearer binding, per-vault serialization locks, Esplora SSRF allowlist, multi-wave `inMempool` + package confirmation tracking, and **SSRF-hardened push/webhook alerts** (`ntfy.sh`, Discord, Slack, or custom HTTPS webhooks + local PWA notifications) when VTXOs near expiry or emergency exits broadcast.
-- **Mistake-Proof Send Guardrails & Send All:** Blocks invisible and look-alike Unicode homoglyph attacks, verifies BIP-173/BIP-350 Bech32/Bech32m (v0/v1 only) and double-SHA256 Base58Check checksums, locks authoritative invoice amounts against BIP-321 conflicts, reserves pending/in-flight sends, offers fee-aware **Send All**, requires **Hold-to-Send** on large transfers, and provides a **5-Second Undo Recall** window before broadcast.
-- **Offline PWA & 7-Currency Zero-Cloudflare Pricing:** Hash-versioned Service Worker (`public/sw.js`) caches the app shell and verified WASM binary for instant offline startup, paired with live `USD / EUR / GBP / CAD / CHF / AUD / JPY` spot pricing from `mempool.space` (with Gemini USD fallback & offline caching).
+- **Everyday Speed — `Send · Scan · Receive` & Live Fiat Entry:** Launch the QR scanner in 1 tap from Home, toggle live between **sats and 7 fiat currencies (`USD / EUR / GBP / CAD / CHF / AUD / JPY`)** right inside Send & Receive, and sweep exact spendable funds with fee-aware **Send All** (while fixed BOLT11 invoices stay strictly locked to exact satoshis).
+- **60-Second "Make Your Vault Unsinkable" Checklist:** Walks new users through verifying 3 seed words, saving an AES-256-GCM Recovery Capsule, and arming Face ID / Passkey unlock (or Watchtower alerts), collapsing into an **Unsinkable · 100% Protected** badge once complete.
+- **Hardened Key Vault, Biometric Passkey PRF Unlock & Printable Swiss Backup Sheet (`src/vault-storage.js`, `src/passkey-unlock.js`):** Real BIP-39 mnemonic generated inside WebAssembly and encrypted at rest with **`keel-vault-v2` (PBKDF2-SHA256 600,000 iterations + AES-256-GCM + AAD header binding)**. Hardware-backed **Face ID / Touch ID / Windows Hello** unlock verifies WebAuthn `UP`+`UV` flags and `rpId`, zeroizes raw PRF output after key derivation, and pairs with a `@media print` **Swiss Paper Recovery Sheet** that auto-wipes from DOM after printing.
+- **Dual Ark + BDK L1 Exit Reserve (`Wallet.openWithOnchain`):** Opens both your instant Ark wallet and a real Taproot BDK on-chain wallet dedicated to funding unilateral P2A CPFP exits, with `computeSafeBoardAmountSats()` automatically preserving your required Layer 1 exit reserve floor.
+- **Encrypted Local Guardian + Optional 1-Click 24/7 Zero-Trust Watchtower:** Caches pre-signed emergency exit kits encrypted in IndexedDB with zero server required—and optionally connects over HTTPS to your own private Watchtower (`watchtower/server.js`) with cryptographic `vaultId` ↔ bearer binding, multi-wave `inMempool` + package confirmation tracking, and **IP-pinned SSRF-hardened push/webhook alerts** (`ntfy.sh`, Discord, Slack, or custom HTTPS webhooks).
+- **Mistake-Proof Send Guardrails:** Blocks invisible & look-alike Unicode homoglyph attacks, warns on typosquatted contacts, validates scanned **and pasted** BIP-21/321 URIs (blocking `req-*`, duplicate `?amount=`, and query-vs-BOLT11 conflicts), verifies BIP-173/BIP-350 Bech32/Bech32m (v0/v1 only) and double-SHA256 Base58Check checksums, requires **Hold-to-Send** on large transfers, and provides a **5-Second Undo Recall** window before broadcast.
 
 ---
-
-## Self-Hosting with Docker (1 Command)
-
-Run both the hardened Keel PWA (`:8080`, Nginx with explicit `connect-src` CSP) and the non-root Zero-Trust Watchtower together with zero third-party hosting:
-
-```bash
-docker compose up --build -d
-```
 
 ## 1-Click 24/7 Watchtower Deployment
 
@@ -58,6 +61,14 @@ On GitHub Pages, Keel automatically runs in **Local Guardian** mode with zero se
 Once live, paste your Watchtower's `https://...` URL into **Safety Shield &rarr; 02 Pre-Signed Exit &amp; Watchtower &rarr; Connect**, then add an `ntfy.sh` or webhook URL in **Settings &rarr; Security &amp; Alerts &rarr; Send Test Alert**.
 
 > **Optional private lock:** Set `WATCHTOWER_REGISTRATION_KEY=<random-secret>` on your Watchtower so only your own vaults can register. If you self-host the Keel frontend on a custom domain, add your origin to `WATCHTOWER_CORS_ORIGINS` (comma-separated).
+
+## Self-Hosting Full Stack with Docker (1 Command)
+
+Run both the hardened Keel PWA (`:8080`, Nginx with explicit `connect-src` CSP) and the non-root Zero-Trust Watchtower together:
+
+```bash
+docker compose up --build -d
+```
 
 ## Local Development & Automated Testing
 
