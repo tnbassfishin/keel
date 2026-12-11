@@ -662,6 +662,17 @@ button, a, input, select, textarea, [role="button"] {
   gap: 10px;
 }
 
+.action-row.action-row-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.action-row.action-row-3 .btn {
+  padding-left: 10px;
+  padding-right: 10px;
+  min-width: 0;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;
@@ -2493,6 +2504,141 @@ html[data-vault-hint="unlock"] #gate-unlock-panel {
   text-decoration: none;
   display: inline-flex;
   align-items: center;
+}
+
+/* 60-Second Unsinkable Vault Checklist (v1.3) */
+.unsinkable-card {
+  border-color: var(--border-strong);
+}
+
+.unsinkable-card.all-done {
+  border-color: var(--safe-border);
+  background: var(--safe-bg);
+}
+
+.unsinkable-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.unsinkable-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.unsinkable-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.unsinkable-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font: inherit;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.unsinkable-step:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.unsinkable-step.done {
+  opacity: 0.72;
+  border-color: var(--safe-border);
+}
+
+.unsinkable-check {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  border: 1px solid var(--border-strong);
+  color: var(--ink-secondary);
+  background: var(--bg-surface);
+}
+
+.unsinkable-step.done .unsinkable-check {
+  background: var(--safe-green);
+  border-color: var(--safe-green);
+  color: var(--btn-safe-ink);
+}
+
+.unsinkable-step-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.unsinkable-step-text strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.unsinkable-step-text span {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  line-height: 1.35;
+}
+
+.unsinkable-arrow {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+/* Fiat / Sats Amount Entry Controls (v1.3) */
+.amount-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.amount-unit-toggle {
+  padding: 3px 9px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-amber-bright);
+  border-color: var(--border-strong);
+  flex-shrink: 0;
+}
+
+.amount-unit-toggle:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.amount-equiv-hint {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  margin-top: 2px;
 }
 
 /* Reduced Motion Respect */

@@ -601,3 +601,37 @@ export function computeSafeBoardAmountSats(confirmedOnchainSats, exitBroadcastFe
     requiredReserveSats,
   };
 }
+
+/**
+ * Strictly parse a fiat amount string (e.g. "20", "15.50", "1500" JPY) into whole satoshis (v1.3).
+ * Rejects scientific notation, negatives, excessive decimals, non-positive rates, and > 21M BTC.
+ */
+export function parseFiatToSatoshis(rawFiat, fiatRate, { decimals = 2, allowZero = false } = {}) {
+  const rate = Number(fiatRate);
+  if (!Number.isFinite(rate) || rate <= 0) return null;
+  const dec = Number.isInteger(decimals) && decimals >= 0 && decimals <= 4 ? decimals : 2;
+  const cleaned = String(rawFiat ?? '')
+    .trim()
+    .replace(/^[$€£¥]\s*/, '');
+  if (cleaned === '') return allowZero ? 0 : null;
+  const pattern = dec === 0 ? /^\d+$/ : new RegExp(`^\\d+(?:\\.\\d{1,${dec}})?$`);
+  if (!pattern.test(cleaned)) return null;
+  const fiatVal = Number(cleaned);
+  if (!Number.isFinite(fiatVal) || fiatVal < 0) return null;
+  if (fiatVal === 0) return allowZero ? 0 : null;
+  const sats = Math.round((fiatVal / rate) * 1e8);
+  if (!Number.isSafeInteger(sats) || sats <= 0 || sats > BARK_CONSTANTS.MAX_SUPPLY_SATS) {
+    return null;
+  }
+  return sats;
+}
+
+/** Format an integer satoshi amount into a plain editable fiat decimal string (v1.3) */
+export function formatSatsAsFiatInput(sats, fiatRate, decimals = 2) {
+  const n = Number(sats);
+  const rate = Number(fiatRate);
+  if (!Number.isFinite(n) || n <= 0 || !Number.isFinite(rate) || rate <= 0) return '';
+  const dec = Number.isInteger(decimals) && decimals >= 0 && decimals <= 4 ? decimals : 2;
+  const val = (n / 1e8) * rate;
+  return dec === 0 ? String(Math.round(val)) : val.toFixed(dec);
+}

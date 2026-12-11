@@ -63,9 +63,9 @@ Once live, paste your Watchtower's `https://...` URL into **Safety Shield &rarr;
 
 ```bash
 npm ci --ignore-scripts
-npm test             # 45 security, crypto, Watchtower, Passkey PRF & BIP-321 unit tests
+npm test             # 46 security, crypto, Watchtower, Passkey PRF, Fiat & BIP-321 unit tests
 npm run build        # Verifies WASM SHA-256 checksum & builds production bundle (Vite 8)
-npm run test:e2e     # 6 headless Chromium E2E tests (PWA SW, camera QR, mobile viewport, alerts, contacts, spoof shield)
+npm run test:e2e     # 7 headless Chromium E2E tests (PWA SW, direct Scan, Fiat/Sats entry, mobile viewport, alerts, contacts)
 npm run watchtower   # Starts Watchtower on http://127.0.0.1:8787
 npm run dev          # Starts Keel PWA on http://127.0.0.1:5173
 ```

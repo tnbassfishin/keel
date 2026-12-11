@@ -24,6 +24,8 @@ import {
   matchSavedContacts,
   validateRemoteServiceUrl,
   computeSafeBoardAmountSats,
+  parseFiatToSatoshis,
+  formatSatsAsFiatInput,
   formatAmount,
 } from '../src/zero-loss-engine.js';
 import {
@@ -1662,6 +1664,35 @@ describe('Fifth-Pass Security Audit Regressions (R5-01..R5-06)', () => {
     });
   });
 });
+
+describe('Keel v1.3 — Fiat-to-Sats Entry, Direct Scan & Unsinkable Checklist', () => {
+  it('strictly converts fiat amounts (USD/EUR/JPY) to integer satoshis and rejects malformed or overflow inputs', () => {
+    // At $100,000/BTC: $10 = 10,000 sats, $0.50 = 500 sats, €25 = 25,000 sats
+    assert.equal(parseFiatToSatoshis('10', 100_000), 10_000);
+    assert.equal(parseFiatToSatoshis('$10.50', 100_000), 10_500);
+    assert.equal(parseFiatToSatoshis('€25.00', 100_000), 25_000);
+    assert.equal(parseFiatToSatoshis('0', 100_000, { allowZero: true }), 0);
+    assert.equal(parseFiatToSatoshis('', 100_000, { allowZero: true }), 0);
+    assert.equal(parseFiatToSatoshis('0', 100_000, { allowZero: false }), null);
+
+    // Zero-decimal currency (JPY)
+    assert.equal(parseFiatToSatoshis('¥15000', 15_000_000, { decimals: 0 }), 100_000);
+    assert.equal(parseFiatToSatoshis('1500.5', 15_000_000, { decimals: 0 }), null);
+
+    // Reject scientific notation, negatives, excessive decimals, bad rates, and > 21M BTC
+    assert.equal(parseFiatToSatoshis('1e5', 100_000), null);
+    assert.equal(parseFiatToSatoshis('-10', 100_000), null);
+    assert.equal(parseFiatToSatoshis('10.123', 100_000, { decimals: 2 }), null);
+    assert.equal(parseFiatToSatoshis('10', 0), null);
+    assert.equal(parseFiatToSatoshis('9999999999999', 100_000), null);
+
+    // Clean editable fiat formatting
+    assert.equal(formatSatsAsFiatInput(25_000, 100_000, 2), '25.00');
+    assert.equal(formatSatsAsFiatInput(100_000, 15_000_000, 0), '15000');
+    assert.equal(formatSatsAsFiatInput(0, 100_000, 2), '');
+  });
+});
+
 
 
 

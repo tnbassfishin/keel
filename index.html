@@ -228,14 +228,61 @@
             <span class="shield-strip-link">Inspect &rarr;</span>
           </div>
 
-          <div class="action-row">
+          <div class="action-row action-row-3">
             <button class="btn btn-primary" id="btn-open-send" type="button">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
               Send
             </button>
+            <button class="btn btn-secondary" id="btn-open-scan" type="button" aria-label="Scan QR Code">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"></path><path d="M17 3h2a2 2 0 0 1 2 2v2"></path><path d="M21 17v2a2 2 0 0 1-2 2h-2"></path><path d="M7 21H5a2 2 0 0 1-2-2v-2"></path><rect x="8" y="8" width="8" height="8" rx="1"></rect></svg>
+              Scan
+            </button>
             <button class="btn btn-secondary" id="btn-open-receive" type="button">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="17" y1="7" x2="7" y2="17"></line><polyline points="17 17 7 17 7 7"></polyline></svg>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><line x1="17" y1="7" x2="7" y2="17"></line><polyline points="17 17 7 17 7 7"></polyline></svg>
               Receive
+            </button>
+          </div>
+        </div>
+
+        <!-- 60-Second Unsinkable Vault Checklist (v1.3) -->
+        <div class="card card-compact unsinkable-card" id="unsinkable-card" style="display:none;">
+          <div class="unsinkable-header">
+            <div class="unsinkable-title-wrap">
+              <span class="pill-status warn" id="unsinkable-progress-pill">0/3</span>
+              <div>
+                <h2 class="section-title" id="unsinkable-title" style="font-size:14px;">Make Your Vault Unsinkable</h2>
+                <p class="section-subtitle" id="unsinkable-subtitle">3 quick steps so you can never lose access to your bitcoin.</p>
+              </div>
+            </div>
+            <button class="icon-close" id="btn-dismiss-unsinkable" type="button" aria-label="Dismiss checklist" title="Dismiss">&times;</button>
+          </div>
+          <div class="meter-track" id="unsinkable-track" style="margin:10px 0 12px;">
+            <div class="meter-fill" id="unsinkable-progress-fill" style="width:0%;"></div>
+          </div>
+          <div class="unsinkable-steps" id="unsinkable-steps">
+            <button class="unsinkable-step" id="unsinkable-step-seed" type="button">
+              <span class="unsinkable-check" id="unsinkable-check-seed">1</span>
+              <span class="unsinkable-step-text">
+                <strong>Verify 3 Recovery Words</strong>
+                <span>Confirm your 12-word phrase is written down accurately.</span>
+              </span>
+              <span class="unsinkable-arrow" aria-hidden="true">&rarr;</span>
+            </button>
+            <button class="unsinkable-step" id="unsinkable-step-capsule" type="button">
+              <span class="unsinkable-check" id="unsinkable-check-capsule">2</span>
+              <span class="unsinkable-step-text">
+                <strong>Save Encrypted Recovery Capsule</strong>
+                <span>AES-256-GCM encrypted backup safe for iCloud, Files, or USB.</span>
+              </span>
+              <span class="unsinkable-arrow" aria-hidden="true">&rarr;</span>
+            </button>
+            <button class="unsinkable-step" id="unsinkable-step-bio" type="button">
+              <span class="unsinkable-check" id="unsinkable-check-bio">3</span>
+              <span class="unsinkable-step-text">
+                <strong id="unsinkable-bio-title">Enable Face ID / Passkey Unlock</strong>
+                <span id="unsinkable-bio-desc">1-tap biometric unlock backed by your device hardware.</span>
+              </span>
+              <span class="unsinkable-arrow" aria-hidden="true">&rarr;</span>
             </button>
           </div>
         </div>
@@ -708,14 +755,18 @@
       <div id="send-safety-feedback"></div>
 
       <div class="field">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <label for="send-amount">Amount (sats)</label>
+        <div class="amount-label-row">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <label for="send-amount" id="send-amount-label">Amount (sats)</label>
+            <button class="chip amount-unit-toggle" id="btn-send-unit-toggle" type="button" title="Switch between satoshis and fiat">⇄ USD</button>
+          </div>
           <span class="mono" id="send-spendable-hint" style="font-size:11.5px;color:var(--ink-muted);">Available: 0 sats</span>
         </div>
         <div class="dest-input-row">
-          <input class="input input-mono" id="send-amount" type="number" inputmode="numeric" min="1" placeholder="10000" />
+          <input class="input input-mono" id="send-amount" type="text" inputmode="numeric" autocomplete="off" placeholder="10000" />
           <button class="btn btn-secondary btn-sm" id="btn-send-all" type="button" style="flex-shrink:0;">Send All</button>
         </div>
+        <div class="mono amount-equiv-hint" id="send-amount-equiv">≈ $0.00 USD</div>
       </div>
 
       <div class="field">
@@ -770,8 +821,12 @@
       <p style="margin:0;font-size:13px;color:var(--ink-secondary);">Generated live by <code>wallet.bip321Uri()</code>. Add an amount to include a live BOLT11 Lightning invoice alongside your Ark and Taproot L1 addresses.</p>
 
       <div class="field">
-        <label for="recv-amount">Request Specific Amount (optional, sats &mdash; required for BOLT11)</label>
-        <input class="input input-mono" id="recv-amount" type="number" inputmode="numeric" min="0" placeholder="e.g. 25000" />
+        <div class="amount-label-row">
+          <label for="recv-amount" id="recv-amount-label">Request Amount (optional, sats &mdash; required for BOLT11)</label>
+          <button class="chip amount-unit-toggle" id="btn-recv-unit-toggle" type="button" title="Switch between satoshis and fiat">⇄ USD</button>
+        </div>
+        <input class="input input-mono" id="recv-amount" type="text" inputmode="numeric" autocomplete="off" placeholder="e.g. 25000" />
+        <div class="mono amount-equiv-hint" id="recv-amount-equiv">Open receive (Ark + L1) &mdash; add an amount to include Lightning BOLT11</div>
       </div>
 
       <div class="qr-stage">

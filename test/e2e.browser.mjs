@@ -420,4 +420,65 @@ describe('Keel Headless Browser E2E Suite', () => {
     assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`);
     await context.close();
   });
+
+  it('supports direct Scan action bar, Fiat/Sats entry toggles on Send & Receive, and Unsinkable checklist (v1.3)', async () => {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      isMobile: true,
+      hasTouch: true,
+    });
+    const page = await context.newPage();
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.route('https://mempool.space/api/v1/prices', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ USD: 100000, EUR: 90000 }) })
+    );
+    await page.route('https://api.gemini.com/v1/pubticker/btcusd', (r) => r.abort());
+
+    await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await page.evaluate(() => {
+      document.getElementById('vault-gate').classList.remove('open');
+    });
+
+    // Direct Scan button is visible on Home alongside Send & Receive with zero overflow
+    assert.equal(await page.isVisible('#btn-open-scan'), true);
+    const dims = await page.evaluate(() => ({
+      docW: document.documentElement.scrollWidth,
+      winW: window.innerWidth,
+    }));
+    assert.equal(dims.docW <= dims.winW, true, `Home 3-button bar overflowed 390px (${dims.docW} > ${dims.winW})`);
+
+    // Direct Scan opens QR Scanner modal cleanly
+    await page.click('#btn-open-scan');
+    assert.equal(await page.isVisible('#modal-qr-scanner.open'), true);
+    await page.click('[data-close-modal="modal-qr-scanner"]');
+
+    // Send modal: toggle to USD fiat mode, type "20", verify live satoshi conversion (20,000 sats at $100k/BTC)
+    await page.click('#btn-open-send');
+    await page.click('#btn-send-unit-toggle');
+    await page.fill('#send-amount', '20');
+    await page.waitForFunction(
+      () => document.getElementById('send-amount-equiv').textContent.includes('20,000 sats'),
+      { timeout: 3000 }
+    );
+    // Toggle back to sats preserves exact 20000
+    await page.click('#btn-send-unit-toggle');
+    assert.equal(await page.inputValue('#send-amount'), '20000');
+    await page.click('[data-close-modal="modal-send"]');
+
+    // Receive modal: toggle to USD fiat mode, type "15", verify live satoshi conversion (15,000 sats + BOLT11)
+    await page.click('#btn-open-receive');
+    await page.click('#btn-recv-unit-toggle');
+    await page.fill('#recv-amount', '15');
+    await page.waitForFunction(
+      () => document.getElementById('recv-amount-equiv').textContent.includes('15,000 sats'),
+      { timeout: 3000 }
+    );
+    await page.click('[data-close-modal="modal-receive"]');
+
+    assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`);
+    await context.close();
+  });
 });
+

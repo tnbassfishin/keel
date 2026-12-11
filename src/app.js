@@ -45,6 +45,8 @@ import {
   matchSavedContacts,
   validateRemoteServiceUrl,
   computeSafeBoardAmountSats,
+  parseFiatToSatoshis,
+  formatSatsAsFiatInput,
   escapeHtml,
   formatAmount,
 } from './zero-loss-engine.js';
@@ -71,6 +73,9 @@ const savedFiatPref = localStorage.getItem('keel_fiat_currency') || 'USD';
 const appState = {
   theme: localStorage.getItem('bark_theme') || 'light',
   unit: 'sats',
+  sendAmountUnit: 'sats', // 'sats' | 'fiat' (v1.3)
+  recvAmountUnit: 'sats', // 'sats' | 'fiat' (v1.3)
+  unsinkableDismissed: localStorage.getItem('keel_unsinkable_dismissed') === '1',
   unlocked: false,
   biometricEnrolled: false,
   lastExpiryNotifKey: '',
@@ -302,7 +307,7 @@ function formatPriceFeedSummary() {
 }
 
 async function registerOfflinePwa() {
-  const APP_VERSION_LABEL = 'v1.2.4';
+  const APP_VERSION_LABEL = 'v1.3.0';
   const updateStatus = (text) => {
     appState.pwaStatus = text;
     const el = document.getElementById('settings-pwa-status');
@@ -628,10 +633,161 @@ function renderVtxoTreeSvg() {
   });
 }
 
+function getActiveFiatContext() {
+  const { code, rate } = getRateForCurrency(appState.btcUsd, appState.settings.fiatCurrency);
+  const meta = SUPPORTED_FIAT_CURRENCIES[code] || SUPPORTED_FIAT_CURRENCIES.USD;
+  return { code, rate, meta, decimals: meta.decimals };
+}
+
+function syncAmountUnitUi(which) {
+  const isSend = which === 'send';
+  const mode = isSend ? appState.sendAmountUnit : appState.recvAmountUnit;
+  const { code, meta, decimals } = getActiveFiatContext();
+  const labelEl = document.getElementById(isSend ? 'send-amount-label' : 'recv-amount-label');
+  const toggleBtn = document.getElementById(isSend ? 'btn-send-unit-toggle' : 'btn-recv-unit-toggle');
+  const inputEl = document.getElementById(isSend ? 'send-amount' : 'recv-amount');
+  if (!inputEl) return;
+
+  if (mode === 'fiat') {
+    if (labelEl) {
+      labelEl.textContent = isSend
+        ? `Amount (${code})`
+        : `Request Amount (optional, ${code} — required for BOLT11)`;
+    }
+    if (toggleBtn) toggleBtn.textContent = '⇄ sats';
+    inputEl.setAttribute('inputmode', decimals === 0 ? 'numeric' : 'decimal');
+    inputEl.placeholder = decimals === 0 ? 'e.g. 1500' : `e.g. ${meta.symbol}15.00`;
+  } else {
+    if (labelEl) {
+      labelEl.textContent = isSend
+        ? 'Amount (sats)'
+        : 'Request Amount (optional, sats — required for BOLT11)';
+    }
+    if (toggleBtn) toggleBtn.textContent = `⇄ ${code}`;
+    inputEl.setAttribute('inputmode', 'numeric');
+    inputEl.placeholder = isSend ? '10000' : 'e.g. 25000';
+  }
+}
+
+function parseModalAmountSats(which, rawStr, { allowZero = false } = {}) {
+  const mode = which === 'send' ? appState.sendAmountUnit : appState.recvAmountUnit;
+  if (mode === 'fiat') {
+    const { rate, decimals } = getActiveFiatContext();
+    return parseFiatToSatoshis(rawStr, rate, { decimals, allowZero });
+  }
+  return parseStrictSatoshis(rawStr, { allowZero });
+}
+
+function updateModalAmountEquiv(which, parsedSats, rawStr) {
+  const equivEl = document.getElementById(which === 'send' ? 'send-amount-equiv' : 'recv-amount-equiv');
+  if (!equivEl) return;
+  const mode = which === 'send' ? appState.sendAmountUnit : appState.recvAmountUnit;
+  const { code, rate } = getActiveFiatContext();
+  const trimmed = String(rawStr || '').trim();
+
+  if (!trimmed) {
+    equivEl.textContent =
+      which === 'send'
+        ? (mode === 'fiat' ? `≈ 0 sats (${code} live rate)` : `≈ ${formatAmount(0, 'usd', rate, code)} ${code}`)
+        : 'Open receive (Ark + L1) — add an amount to include Lightning BOLT11';
+    return;
+  }
+  if (parsedSats === null) {
+    equivEl.textContent =
+      mode === 'fiat'
+        ? `Enter a valid ${code} amount`
+        : 'Enter a whole satoshi integer';
+    return;
+  }
+  if (parsedSats === 0) {
+    equivEl.textContent =
+      which === 'recv'
+        ? 'Open receive (Ark + L1) — add an amount to include Lightning BOLT11'
+        : `≈ ${formatAmount(0, 'usd', rate, code)} ${code}`;
+    return;
+  }
+  const suffix = which === 'recv' ? ' · BOLT11 Lightning included' : '';
+  equivEl.textContent =
+    mode === 'fiat'
+      ? `≈ ${parsedSats.toLocaleString('en-US')} sats${suffix}`
+      : `≈ ${formatAmount(parsedSats, 'usd', rate, code)} ${code}${suffix}`;
+}
+
+function renderUnsinkableChecklist() {
+  const card = document.getElementById('unsinkable-card');
+  if (!card) return;
+  if (!appState.unlocked || appState.unsinkableDismissed) {
+    card.style.display = 'none';
+    return;
+  }
+  card.style.display = 'block';
+
+  const supportsBio = isPasskeySupported();
+  const step1Done = Boolean(appState.seedVerified);
+  const step2Done = Boolean(appState.capsuleExported);
+  const step3Done = supportsBio
+    ? Boolean(appState.biometricEnrolled)
+    : Boolean(appState.watchtowerStatus.online || appState.settings.alertWebhookUrl);
+
+  const bioTitle = document.getElementById('unsinkable-bio-title');
+  const bioDesc = document.getElementById('unsinkable-bio-desc');
+  if (bioTitle && bioDesc) {
+    if (supportsBio) {
+      bioTitle.textContent = 'Enable Face ID / Passkey Unlock';
+      bioDesc.textContent = '1-tap biometric unlock backed by your device hardware.';
+    } else {
+      bioTitle.textContent = 'Arm 24/7 Watchtower or Push Alerts';
+      bioDesc.textContent = 'Get pinged before VTXOs expire with automatic L1 exit protection.';
+    }
+  }
+
+  const updateStepRow = (stepId, checkId, idxLabel, done) => {
+    const row = document.getElementById(stepId);
+    const chk = document.getElementById(checkId);
+    if (row) row.classList.toggle('done', done);
+    if (chk) chk.textContent = done ? '✓' : idxLabel;
+  };
+  updateStepRow('unsinkable-step-seed', 'unsinkable-check-seed', '1', step1Done);
+  updateStepRow('unsinkable-step-capsule', 'unsinkable-check-capsule', '2', step2Done);
+  updateStepRow('unsinkable-step-bio', 'unsinkable-check-bio', '3', step3Done);
+
+  const doneCount = [step1Done, step2Done, step3Done].filter(Boolean).length;
+  const allDone = doneCount === 3;
+  card.classList.toggle('all-done', allDone);
+
+  const pill = document.getElementById('unsinkable-progress-pill');
+  if (pill) {
+    pill.textContent = `${doneCount}/3`;
+    pill.className = `pill-status ${allDone ? 'ok' : 'warn'}`;
+  }
+  const titleEl = document.getElementById('unsinkable-title');
+  const subEl = document.getElementById('unsinkable-subtitle');
+  const trackEl = document.getElementById('unsinkable-track');
+  const fillEl = document.getElementById('unsinkable-progress-fill');
+  const stepsEl = document.getElementById('unsinkable-steps');
+
+  if (allDone) {
+    if (titleEl) titleEl.textContent = 'Unsinkable · 100% Protected';
+    if (subEl) subEl.textContent = 'Seed verified, encrypted capsule saved, and hardware protection armed.';
+    if (trackEl) trackEl.style.display = 'none';
+    if (stepsEl) stepsEl.style.display = 'none';
+  } else {
+    if (titleEl) titleEl.textContent = 'Make Your Vault Unsinkable';
+    if (subEl) subEl.textContent = `${3 - doneCount} quick step${3 - doneCount === 1 ? '' : 's'} left so you can never lose access to your bitcoin.`;
+    if (trackEl) trackEl.style.display = 'block';
+    if (fillEl) fillEl.style.width = `${Math.round((doneCount / 3) * 100)}%`;
+    if (stepsEl) stepsEl.style.display = 'flex';
+  }
+}
+
 function renderAll() {
   applyTheme();
   const snap = appState.snapshot;
   if (!snap) return;
+
+  renderUnsinkableChecklist();
+  syncAmountUnitUi('send');
+  syncAmountUnitUi('recv');
 
   const { passed, total, checks, exitFee, onchainBal, reserveOk } = computeZeroLossScore();
   const arkTotal = snap.balanceSummary?.totalSats || 0;
@@ -1314,15 +1470,22 @@ async function openLiveSession({ mnemonic, watchtowerSecret, network, seedVerifi
   showToast(`Keel connected live on Bitcoin ${network}!`);
 }
 
-/** Real BIP-321 Scannable QR Receive (strict satoshi parsing — F-05) */
+/** Real BIP-321 Scannable QR Receive (strict satoshi & fiat parsing — F-05, v1.3) */
 async function refreshReceiveQr() {
   const qrBox = document.getElementById('recv-qr-svg');
   const uriEl = document.getElementById('recv-uri-text');
   const rawAmt = document.getElementById('recv-amount').value;
-  const amountSat = parseStrictSatoshis(rawAmt, { allowZero: true });
+  syncAmountUnitUi('recv');
+  const amountSat = parseModalAmountSats('recv', rawAmt, { allowZero: true });
+  updateModalAmountEquiv('recv', amountSat, rawAmt);
   if (amountSat === null) {
     uriEl.textContent = '';
-    qrBox.innerHTML = '<span style="font-size:12px;color:#b91c1c;padding:8px;text-align:center;">Enter a valid whole satoshi integer.</span>';
+    const { code } = getActiveFiatContext();
+    const errMsg =
+      appState.recvAmountUnit === 'fiat'
+        ? `Enter a valid ${code} amount (e.g. 15.00).`
+        : 'Enter a valid whole satoshi integer.';
+    qrBox.innerHTML = `<span style="font-size:12px;color:#b91c1c;padding:8px;text-align:center;">${escapeHtml(errMsg)}</span>`;
     return;
   }
 
@@ -1345,18 +1508,24 @@ async function refreshReceiveQr() {
 }
 
 /**
- * Real Send evaluation (Hardened for F-03 & F-05):
+ * Real Send evaluation (Hardened for F-03, F-05 & v1.3 fiat entry):
  * - Monotonic sendEvalSeq discards stale async results
- * - Strict integer satoshi parsing (rejects "1e6", decimals, >21M BTC)
+ * - Strict integer satoshi or validated fiat-to-satoshi parsing (rejects "1e6", >21M BTC)
  * - Freezes immutable verifiedSendIntent tuple used by executeSendPayment()
  */
 async function evaluateSendForm() {
   const mySeq = ++sendEvalSeq;
   const dest = document.getElementById('send-dest').value;
   const amtInput = document.getElementById('send-amount');
+  const unitToggleBtn = document.getElementById('btn-send-unit-toggle');
   const fb = document.getElementById('send-safety-feedback');
   const btn = document.getElementById('btn-confirm-send');
   const btnLabel = document.getElementById('send-btn-label');
+
+  syncAmountUnitUi('send');
+  const previewAmtStr = amtInput.value.trim();
+  const previewSats = previewAmtStr ? parseModalAmountSats('send', previewAmtStr) : 0;
+  updateModalAmountEquiv('send', previewSats, previewAmtStr);
 
   const sendAllBtn = document.getElementById('btn-send-all');
   const spendableHint = document.getElementById('send-spendable-hint');
@@ -1375,6 +1544,7 @@ async function evaluateSendForm() {
   if (!dest.trim()) {
     amtInput.readOnly = false;
     if (sendAllBtn) sendAllBtn.disabled = false;
+    if (unitToggleBtn) unitToggleBtn.disabled = false;
     fb.innerHTML = '';
     document.getElementById('send-rail-label').textContent = 'Waiting for address';
     document.getElementById('send-fee-label').textContent = '—';
@@ -1418,11 +1588,16 @@ async function evaluateSendForm() {
     const option = parsed.defaultOption || parsed.options?.find((o) => !o.errors || o.errors.length === 0) || parsed.options?.[0];
     const hasFixedInvoiceAmt = Number.isSafeInteger(parsed.amountSats) && parsed.amountSats > 0;
     if (hasFixedInvoiceAmt) {
+      // Lock fixed-amount invoices to exact sats mode to eliminate fiat rounding ambiguity
+      appState.sendAmountUnit = 'sats';
+      syncAmountUnitUi('send');
+      if (unitToggleBtn) unitToggleBtn.disabled = true;
       // R2-03 & R5-02: Detect BIP-321 ?amount= mismatch against embedded invoice amount for both pasted & scanned URIs
       if (uriQueryAmt && uriQueryAmt !== parsed.amountSats) {
         amtInput.value = String(parsed.amountSats);
         amtInput.readOnly = true;
         if (sendAllBtn) sendAllBtn.disabled = true;
+        updateModalAmountEquiv('send', parsed.amountSats, String(parsed.amountSats));
         fb.innerHTML = `<div class="callout danger"><strong>Conflicting Payment Amounts Blocked</strong><span>Payment URI query requested ${uriQueryAmt.toLocaleString('en-US')} sats, but the embedded invoice specifies ${parsed.amountSats.toLocaleString('en-US')} sats. Verify directly with the recipient.</span></div>`;
         document.getElementById('send-rail-label').textContent = 'Conflict';
         document.getElementById('send-fee-label').textContent = '—';
@@ -1435,13 +1610,21 @@ async function evaluateSendForm() {
     } else {
       amtInput.readOnly = false;
       if (sendAllBtn) sendAllBtn.disabled = false;
+      if (unitToggleBtn) unitToggleBtn.disabled = false;
       if (uriParsed?.amountSats && !amtInput.value.trim()) {
+        appState.sendAmountUnit = 'sats';
+        syncAmountUnitUi('send');
         amtInput.value = String(uriParsed.amountSats);
       }
     }
 
     const rawAmtStr = amtInput.value.trim();
-    const parsedInputAmt = hasFixedInvoiceAmt ? parsed.amountSats : rawAmtStr ? parseStrictSatoshis(rawAmtStr) : null;
+    const parsedInputAmt = hasFixedInvoiceAmt
+      ? parsed.amountSats
+      : rawAmtStr
+        ? parseModalAmountSats('send', rawAmtStr)
+        : null;
+    updateModalAmountEquiv('send', rawAmtStr ? parsedInputAmt : 0, rawAmtStr);
     const methodType = option?.method?.type || 'unknown';
     document.getElementById('send-rail-label').textContent = methodType.toUpperCase();
 
@@ -1453,7 +1636,12 @@ async function evaluateSendForm() {
     }
 
     if (rawAmtStr && parsedInputAmt === null) {
-      fb.innerHTML = `<div class="callout danger"><strong>Invalid Satoshi Amount</strong><span>Enter a positive whole integer (no decimals or scientific notation).</span></div>`;
+      const { code } = getActiveFiatContext();
+      const detail =
+        appState.sendAmountUnit === 'fiat'
+          ? `Enter a valid positive ${code} amount (no scientific notation or negative numbers).`
+          : 'Enter a positive whole integer (no decimals or scientific notation).';
+      fb.innerHTML = `<div class="callout danger"><strong>Invalid Payment Amount</strong><span>${escapeHtml(detail)}</span></div>`;
       btnLabel.textContent = 'Invalid amount';
       return;
     }
@@ -1878,6 +2066,29 @@ function bindEvents() {
     showToast("Copied real Signet Ark address! Paste it into Second's faucet.");
   });
 
+  // Unsinkable 3-Step Checklist actions (v1.3)
+  document.getElementById('btn-dismiss-unsinkable')?.addEventListener('click', () => {
+    appState.unsinkableDismissed = true;
+    try { localStorage.setItem('keel_unsinkable_dismissed', '1'); } catch { /* ignore */ }
+    renderUnsinkableChecklist();
+  });
+  document.getElementById('unsinkable-step-seed')?.addEventListener('click', () => {
+    clearTransientSeedModal();
+    openModal('modal-seed');
+  });
+  document.getElementById('unsinkable-step-capsule')?.addEventListener('click', () => {
+    document.getElementById('capsule-feedback').innerHTML = '';
+    openModal('modal-capsule');
+  });
+  document.getElementById('unsinkable-step-bio')?.addEventListener('click', () => {
+    if (isPasskeySupported()) {
+      switchView('connect');
+      document.getElementById('security-alerts-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else {
+      switchView('safety');
+    }
+  });
+
   // Send Modal — synchronously invalidates verified intent on ANY input change (F-03)
   document.getElementById('btn-open-send').addEventListener('click', () => {
     openModal('modal-send');
@@ -1887,11 +2098,30 @@ function bindEvents() {
     appState.verifiedSendIntent = null;
     appState.scannedQrAmountSats = null;
     document.getElementById('btn-confirm-send').disabled = true;
+    const rawStr = document.getElementById('send-amount').value.trim();
+    updateModalAmountEquiv('send', rawStr ? parseModalAmountSats('send', rawStr) : 0, rawStr);
     clearTimeout(parseDebounce);
     parseDebounce = setTimeout(evaluateSendForm, 180);
   };
   document.getElementById('send-dest').addEventListener('input', invalidateAndDebounceSend);
   document.getElementById('send-amount').addEventListener('input', invalidateAndDebounceSend);
+
+  document.getElementById('btn-send-unit-toggle')?.addEventListener('click', () => {
+    const amtEl = document.getElementById('send-amount');
+    if (amtEl.readOnly) return;
+    const currentRaw = amtEl.value.trim();
+    const currentSats = currentRaw ? parseModalAmountSats('send', currentRaw) : null;
+    const { rate, decimals } = getActiveFiatContext();
+    appState.sendAmountUnit = appState.sendAmountUnit === 'sats' ? 'fiat' : 'sats';
+    syncAmountUnitUi('send');
+    if (currentSats && currentSats > 0) {
+      amtEl.value =
+        appState.sendAmountUnit === 'fiat'
+          ? formatSatsAsFiatInput(currentSats, rate, decimals)
+          : String(currentSats);
+    }
+    invalidateAndDebounceSend();
+  });
 
   document.getElementById('btn-send-all')?.addEventListener('click', async () => {
     const amtEl = document.getElementById('send-amount');
@@ -1944,6 +2174,8 @@ function bindEvents() {
 
     appState.verifiedSendIntent = null;
     appState.scannedQrAmountSats = null;
+    appState.sendAmountUnit = 'sats';
+    syncAmountUnitUi('send');
     amtEl.value = String(maxSendable);
     showToast(
       estFee > 0
@@ -1953,7 +2185,7 @@ function bindEvents() {
     evaluateSendForm();
   });
 
-  // Camera & Image QR Scanner on Send
+  // Camera & Image QR Scanner (accessible directly from Home Scan button AND inside Send modal)
   const applyScannedQrText = (rawText) => {
     try {
       const parsed = parseScannedPaymentPayload(rawText);
@@ -1962,9 +2194,17 @@ function bindEvents() {
       const noteEl = document.getElementById('send-note');
       destEl.value = parsed.destination;
       appState.scannedQrAmountSats = parsed.amountSats || null;
-      if (parsed.amountSats) amtEl.value = String(parsed.amountSats);
+      if (parsed.amountSats) {
+        appState.sendAmountUnit = 'sats';
+        syncAmountUnitUi('send');
+        amtEl.value = String(parsed.amountSats);
+      }
       if (parsed.note) noteEl.value = parsed.note;
       closeModal('modal-qr-scanner');
+      // If Scan was launched directly from Home, open Send modal automatically with parsed payload
+      if (!document.getElementById('modal-send').classList.contains('open')) {
+        openModal('modal-send');
+      }
       showToast(
         parsed.amountSats
           ? `Scanned QR (${parsed.amountSats.toLocaleString('en-US')} sats)`
@@ -2001,10 +2241,12 @@ function bindEvents() {
     }
   };
 
-  document.getElementById('btn-open-qr-scan').addEventListener('click', () => {
+  const openQrScannerModal = () => {
     openModal('modal-qr-scanner');
     startCameraScanner('environment');
-  });
+  };
+  document.getElementById('btn-open-qr-scan').addEventListener('click', openQrScannerModal);
+  document.getElementById('btn-open-scan')?.addEventListener('click', openQrScannerModal);
 
   document.getElementById('btn-qr-flip').addEventListener('click', () => {
     const nextFacing = qrScanner.facingMode === 'environment' ? 'user' : 'environment';
@@ -2035,6 +2277,8 @@ function bindEvents() {
     chip.addEventListener('click', () => {
       const destEl = document.getElementById('send-dest');
       const amtEl = document.getElementById('send-amount');
+      appState.sendAmountUnit = 'sats';
+      syncAmountUnitUi('send');
       if (chip.dataset.preset === 'spoof') {
         destEl.value = 's\u0430toshi@trustedwallet.com';
         amtEl.value = '250000';
@@ -2082,8 +2326,25 @@ function bindEvents() {
     refreshReceiveQr();
   });
   document.getElementById('recv-amount').addEventListener('input', () => {
+    const rawAmt = document.getElementById('recv-amount').value;
+    updateModalAmountEquiv('recv', parseModalAmountSats('recv', rawAmt, { allowZero: true }), rawAmt);
     clearTimeout(recvDebounce);
     recvDebounce = setTimeout(refreshReceiveQr, 350);
+  });
+  document.getElementById('btn-recv-unit-toggle')?.addEventListener('click', () => {
+    const amtEl = document.getElementById('recv-amount');
+    const currentRaw = amtEl.value.trim();
+    const currentSats = currentRaw ? parseModalAmountSats('recv', currentRaw, { allowZero: true }) : null;
+    const { rate, decimals } = getActiveFiatContext();
+    appState.recvAmountUnit = appState.recvAmountUnit === 'sats' ? 'fiat' : 'sats';
+    syncAmountUnitUi('recv');
+    if (currentSats && currentSats > 0) {
+      amtEl.value =
+        appState.recvAmountUnit === 'fiat'
+          ? formatSatsAsFiatInput(currentSats, rate, decimals)
+          : String(currentSats);
+    }
+    refreshReceiveQr();
   });
   document.getElementById('btn-copy-uri').addEventListener('click', async () => {
     await navigator.clipboard?.writeText(appState.lastReceiveData?.uri || '').catch(() => {});
