@@ -205,9 +205,41 @@ export async function decryptRecoveryCapsule(capsule, passphrase) {
   return JSON.parse(new TextDecoder().decode(decrypted));
 }
 
-/** Generate a non-extractable session AES-256-GCM key for encrypting local exit snapshots (F-02) */
+export const EXPECTED_WASM_SHA256 = 'b0d70f9e2f81432f001a408faf91bd1d78b8fbaaf9fde54c5a900efbeb4a1f08';
+
+/** Generate a non-extractable random session AES-256-GCM key */
 export async function generateSessionAesKey() {
   return crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+/**
+ * Derive a deterministic, non-extractable AES-256-GCM key via HKDF-SHA256 from watchtowerSecret (R2-06).
+ * Keeps local exit snapshots encrypted at rest in IndexedDB while remaining decryptable across browser restarts.
+ */
+export async function deriveLocalExitAesKey(watchtowerSecret) {
+  if (!watchtowerSecret || watchtowerSecret.length < 32) {
+    throw new Error('Invalid secret for local exit key derivation.');
+  }
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(watchtowerSecret),
+    'HKDF',
+    false,
+    ['deriveKey']
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: enc.encode('keel-vault-hkdf-v1'),
+      info: enc.encode('keel-local-exit-v1'),
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
 }
 
 export async function encryptWithSessionKey(aesKey, obj) {

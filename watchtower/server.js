@@ -218,33 +218,48 @@ export function createWatchtowerServer({
     fs.renameSync(tmp, target);
   }
 
+  const MAX_RATE_BUCKETS = 10_000;
+
+  function isPrivateOrLoopbackIp(rawIp) {
+    const ip = String(rawIp || '').replace(/^::ffff:/, '');
+    if (ip === '::1' || ip === '127.0.0.1' || ip.startsWith('127.')) return true;
+    if (ip.startsWith('10.') || ip.startsWith('192.168.')) return true;
+    if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)) return true;
+    if (ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')) return true;
+    return false;
+  }
+
   function getClientIp(req) {
-    if (trustProxy) {
+    const peerIp = req.socket?.remoteAddress || 'unknown';
+    if (trustProxy && isPrivateOrLoopbackIp(peerIp)) {
       const xff = req.headers['x-forwarded-for'];
       if (typeof xff === 'string' && xff.trim()) {
-        // Rightmost non-empty hop added by trusted reverse proxy
+        // Rightmost non-empty hop added by trusted private/loopback reverse proxy (R2-04)
         const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
         if (parts.length > 0) return parts[parts.length - 1];
       }
     }
-    return req.socket?.remoteAddress || 'unknown';
+    return peerIp;
   }
 
   function checkRateLimit(req) {
     const ip = getClientIp(req);
     const now = Date.now();
-    const bucket = rateBuckets.get(ip) || { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
-    if (now > bucket.resetAt) {
-      bucket.count = 0;
-      bucket.resetAt = now + RATE_LIMIT_WINDOW_MS;
+    let bucket = rateBuckets.get(ip);
+    if (!bucket || now > bucket.resetAt) {
+      if (!bucket && rateBuckets.size >= MAX_RATE_BUCKETS) {
+        for (const [k, v] of rateBuckets) {
+          if (now > v.resetAt) rateBuckets.delete(k);
+        }
+        if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+          const oldestKey = rateBuckets.keys().next().value;
+          if (oldestKey !== undefined) rateBuckets.delete(oldestKey);
+        }
+      }
+      bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
     }
     bucket.count += 1;
     rateBuckets.set(ip, bucket);
-    if (rateBuckets.size > 5000) {
-      for (const [k, v] of rateBuckets) {
-        if (now > v.resetAt) rateBuckets.delete(k);
-      }
-    }
     return bucket.count <= RATE_LIMIT_MAX_REQS;
   }
 

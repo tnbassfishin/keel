@@ -13,6 +13,8 @@ import {
   generateWatchtowerSecret,
   deriveVaultIdFromSecret,
   generateSessionAesKey,
+  deriveLocalExitAesKey,
+  EXPECTED_WASM_SHA256,
   encryptWithSessionKey,
   decryptWithSessionKey,
   parseStrictSatoshis,
@@ -25,6 +27,7 @@ import {
   containsForbiddenSecrets,
   isValidRawTxHex,
 } from '../watchtower/server.js';
+import { WatchtowerClient, validateWatchtowerBaseUrl } from '../src/watchtower-client.js';
 import { parseScannedPaymentPayload } from '../src/qr-scanner.js';
 import { fetchLiveBtcUsdRate, isValidBtcUsdRate } from '../src/price-feed.js';
 
@@ -596,4 +599,85 @@ describe('QR Scanner Parser, Live BTC/USD Feed & Offline PWA', () => {
     assert.ok(swSrc.includes('self.registration.scope'), 'SW must resolve URLs relative to scope for subpath deploys');
   });
 });
+
+describe('Second-Pass Security Audit Regressions (R2-01..R2-08)', () => {
+  it('enforces HTTPS on remote Watchtower URLs and never leaks Bearer secret on /health (R2-02)', async () => {
+    assert.equal(validateWatchtowerBaseUrl('https://wt.example.com/'), 'https://wt.example.com');
+    assert.equal(validateWatchtowerBaseUrl('http://127.0.0.1:8787/'), 'http://127.0.0.1:8787');
+    assert.equal(validateWatchtowerBaseUrl('http://localhost:8787'), 'http://localhost:8787');
+    assert.equal(validateWatchtowerBaseUrl('/watchtower-api/'), '/watchtower-api');
+    assert.equal(validateWatchtowerBaseUrl(''), '');
+
+    assert.throws(() => validateWatchtowerBaseUrl('http://evil.example.com'), /HTTPS/);
+    assert.throws(() => validateWatchtowerBaseUrl('//evil.example.com'), /Invalid Watchtower URL/);
+    assert.throws(() => validateWatchtowerBaseUrl('https://user:pass@wt.example.com'), /credentials/);
+    assert.throws(() => validateWatchtowerBaseUrl('javascript:alert(1)'), /HTTPS/);
+
+    // Verify WatchtowerClient.health() omits Authorization header while getVault() sends it
+    const httpMod = await import('node:http');
+    const seenAuth = {};
+    const mockSrv = httpMod.createServer((req, res) => {
+      seenAuth[req.url] = req.headers.authorization || null;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+    try {
+      const client = new WatchtowerClient(`http://127.0.0.1:${mockSrv.address().port}`);
+      const secret = generateWatchtowerSecret();
+      client.setAuthToken(secret);
+      await client.health();
+      await client.getVault('kv_testvault01');
+      assert.equal(seenAuth['/health'], null, '/health must never transmit Bearer secret');
+      assert.equal(seenAuth['/api/v1/vaults/kv_testvault01'], `Bearer ${secret}`);
+    } finally {
+      await new Promise((r) => mockSrv.close(r));
+    }
+  });
+
+  it('derives deterministic non-extractable HKDF local exit key across restarts (R2-06)', async () => {
+    const secretA = generateWatchtowerSecret();
+    const secretB = generateWatchtowerSecret();
+
+    const keySession1 = await deriveLocalExitAesKey(secretA);
+    const keySession2 = await deriveLocalExitAesKey(secretA);
+    const keyOther = await deriveLocalExitAesKey(secretB);
+
+    assert.equal(keySession1.extractable, false);
+    const snapshot = { vtxos: [{ id: 'v1' }], tipHeight: 300_000 };
+    const encrypted = await encryptWithSessionKey(keySession1, snapshot);
+
+    // Decryptable in a new browser session with the same vault secret
+    const restored = await decryptWithSessionKey(keySession2, encrypted);
+    assert.deepEqual(restored, snapshot);
+
+    // Different vault secret fails decryption
+    await assert.rejects(() => decryptWithSessionKey(keyOther, encrypted));
+  });
+
+  it('verifies runtime WASM SHA-256 pinning, SW cache-version binding, BDK address caching, and safe proxy defaults (R2-01, R2-04, R2-05, R2-07)', () => {
+    const engineSrc = fs.readFileSync(path.resolve('src/bark-wasm-engine.js'), 'utf8');
+    const swSrc = fs.readFileSync(path.resolve('public/sw.js'), 'utf8');
+    const dockerfileWt = fs.readFileSync(path.resolve('Dockerfile.watchtower'), 'utf8');
+    const wtSrc = fs.readFileSync(path.resolve('watchtower/server.js'), 'utf8');
+    const vaultSrc = fs.readFileSync(path.resolve('src/vault-storage.js'), 'utf8');
+
+    // R2-01: getSnapshot reuses cached BDK address instead of calling newAddress() every 20s
+    assert.ok(engineSrc.includes('this.getOrCreateOnchainAddress()'));
+    assert.ok(!engineSrc.includes('this.onchain ? this.onchain.newAddress()'));
+
+    // R2-04: Standalone Watchtower Dockerfile defaults TRUST_PROXY=0 & server checks private peer IP
+    assert.ok(dockerfileWt.includes('ENV TRUST_PROXY=0'));
+    assert.ok(wtSrc.includes('isPrivateOrLoopbackIp(peerIp)'));
+    assert.ok(wtSrc.includes('MAX_RATE_BUCKETS'));
+
+    // R2-05: Runtime WASM SHA-256 verification + SW cache version matches pinned hash prefix
+    assert.ok(engineSrc.includes("crypto.subtle.digest('SHA-256', bytes)"));
+    assert.ok(swSrc.includes(EXPECTED_WASM_SHA256.slice(0, 12)));
+
+    // R2-07: unlockEncryptedVault isolates decrypt catch from non-fatal v2 upgrade write
+    assert.ok(vaultSrc.includes('Vault silent v2 upgrade deferred'));
+  });
+});
+
 

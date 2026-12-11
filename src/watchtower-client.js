@@ -1,32 +1,69 @@
 /**
- * Client for the Bark Zero-Trust Pre-Signed Exit Watchtower.
- * Only transmits pre-signed exit packages and client-side AES-256-GCM encrypted capsules.
- * Authenticates vault operations with a public-xpub-derived bearer token (zero private keys).
+ * Client for the Keel Zero-Trust Pre-Signed Exit Watchtower (Hardened for R2-02 & R2-08).
+ * - Only transmits pre-signed exit packages and client-side AES-256-GCM encrypted capsules.
+ * - Authenticates vault operations with a random 256-bit vault-stored bearer secret (zero private keys).
+ * - Enforces HTTPS for remote Watchtower URLs (allowing loopback http:// or same-origin /watchtower-api only).
+ * - Never sends the Authorization Bearer secret on unauthenticated /health probes.
  */
+
+export function validateWatchtowerBaseUrl(rawUrl) {
+  const cleaned = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!cleaned) return '';
+
+  // Allow same-origin relative paths (e.g. /watchtower-api), reject protocol-relative //evil.com
+  if (cleaned.startsWith('/') && !cleaned.startsWith('//')) {
+    return cleaned;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error('Invalid Watchtower URL format.');
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('Watchtower URL must not embed credentials.');
+  }
+
+  const isLoopback =
+    parsed.hostname === '127.0.0.1' ||
+    parsed.hostname === 'localhost' ||
+    parsed.hostname === '[::1]';
+
+  if (parsed.protocol === 'https:') {
+    return cleaned;
+  }
+  if (parsed.protocol === 'http:' && isLoopback) {
+    return cleaned;
+  }
+
+  throw new Error('Remote Watchtower URL must use HTTPS to protect your vault bearer token.');
+}
 
 export class WatchtowerClient {
   constructor(baseUrl = '/watchtower-api') {
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
+    this.baseUrl = validateWatchtowerBaseUrl(baseUrl);
     this.authToken = '';
   }
 
   setBaseUrl(url) {
-    this.baseUrl = (url || '').replace(/\/+$/, '');
+    this.baseUrl = validateWatchtowerBaseUrl(url);
   }
 
   setAuthToken(token) {
     this.authToken = token || '';
   }
 
-  async _fetch(path, options = {}) {
+  async _fetch(path, options = {}, { sendAuth = true } = {}) {
     if (!this.baseUrl) {
       throw new Error('Watchtower URL is not configured.');
     }
     const headers = {
-      'Content-Type': 'application/json',
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
       ...(options.headers || {}),
     };
-    if (this.authToken) {
+    if (sendAuth && this.authToken) {
       headers.Authorization = `Bearer ${this.authToken}`;
     }
 
@@ -36,6 +73,8 @@ export class WatchtowerClient {
       const res = await fetch(`${this.baseUrl}${path}`, {
         ...options,
         headers,
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
         signal: controller.signal,
       });
       const data = await res.json().catch(() => ({}));
@@ -48,8 +87,9 @@ export class WatchtowerClient {
     }
   }
 
+  /** Unauthenticated liveness probe — intentionally never transmits Bearer secret (R2-02) */
   health() {
-    return this._fetch('/health');
+    return this._fetch('/health', { method: 'GET' }, { sendAuth: false });
   }
 
   getVault(vaultId) {

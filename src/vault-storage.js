@@ -137,33 +137,40 @@ export async function unlockEncryptedVault(passphrase) {
   if (!rec || !rec.encryptedSeed) {
     throw new Error('No encrypted vault found on this device.');
   }
-  try {
-    const decrypted = await decryptRecoveryCapsule(rec.encryptedSeed, passphrase);
-    let watchtowerSecret = decrypted.watchtowerSecret;
-    const network = rec.network || decrypted.network || 'Signet';
 
-    // Seamless upgrade for legacy v1 vaults lacking a random secret or 600k KDF
-    if (!watchtowerSecret || rec.encryptedSeed.format !== 'keel-vault-v2') {
-      watchtowerSecret = watchtowerSecret || generateWatchtowerSecret();
+  let decrypted;
+  try {
+    decrypted = await decryptRecoveryCapsule(rec.encryptedSeed, passphrase);
+  } catch {
+    throw new Error('Incorrect vault passphrase.');
+  }
+
+  let watchtowerSecret = decrypted.watchtowerSecret;
+  const network = rec.network || decrypted.network || 'Signet';
+
+  // Best-effort seamless upgrade for legacy v1 vaults lacking a random secret or 600k KDF (R2-07)
+  if (!watchtowerSecret || rec.encryptedSeed.format !== 'keel-vault-v2') {
+    watchtowerSecret = watchtowerSecret || generateWatchtowerSecret();
+    try {
       const upgraded = await encryptRecoveryCapsule(
         { mnemonic: decrypted.mnemonic, network, watchtowerSecret },
         passphrase,
         1 // preserve existing passphrase during silent upgrade
       );
       await idbPut(VAULT_RECORD_KEY, { ...rec, encryptedSeed: upgraded });
+    } catch (err) {
+      console.warn('Vault silent v2 upgrade deferred (storage error):', err);
     }
-
-    return {
-      mnemonic: decrypted.mnemonic,
-      watchtowerSecret,
-      network,
-      seedVerified: Boolean(rec.seedVerified),
-      capsuleExported: Boolean(rec.capsuleExported),
-      settings: rec.settings || {},
-    };
-  } catch {
-    throw new Error('Incorrect vault passphrase.');
   }
+
+  return {
+    mnemonic: decrypted.mnemonic,
+    watchtowerSecret,
+    network,
+    seedVerified: Boolean(rec.seedVerified),
+    capsuleExported: Boolean(rec.capsuleExported),
+    settings: rec.settings || {},
+  };
 }
 
 /** Complete wipe: clears Keel vault, encrypted exit snapshots, and all Bark/BDK IndexedDB stores (F-10) */

@@ -11,8 +11,10 @@ import initBarkWasm, {
   generateMnemonic as barkGenerateMnemonic,
   validateMnemonic as barkValidateMnemonic,
 } from '@secondts/bark/web';
+import { EXPECTED_WASM_SHA256, isValidOnchainAddressForNetwork } from './zero-loss-engine.js';
 
-const WASM_URL = `${import.meta.env.BASE_URL || '/'}bark_ffi_wasm_bg.wasm`;
+const WASM_HASH_PREFIX = EXPECTED_WASM_SHA256.slice(0, 12);
+const WASM_URL = `${import.meta.env.BASE_URL || '/'}bark_ffi_wasm_bg.wasm?v=${WASM_HASH_PREFIX}`;
 
 export const NETWORK_PRESETS = {
   Signet: {
@@ -35,9 +37,29 @@ export const NETWORK_PRESETS = {
 
 let wasmReadyPromise = null;
 
+async function fetchAndVerifyWasmBytes(url) {
+  const res = await fetch(url, { credentials: 'omit' });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Bark WASM binary (HTTP ${res.status}).`);
+  }
+  const bytes = await res.arrayBuffer();
+  const digestBuf = await crypto.subtle.digest('SHA-256', bytes);
+  const actualHex = Array.from(new Uint8Array(digestBuf), (b) => b.toString(16).padStart(2, '0')).join('');
+  if (actualHex !== EXPECTED_WASM_SHA256) {
+    throw new Error('Bark WASM integrity check failed (SHA-256 mismatch). Reload or clear cached site data.');
+  }
+  return bytes;
+}
+
 export async function ensureWasmInitialized() {
   if (!wasmReadyPromise) {
-    wasmReadyPromise = initBarkWasm({ module_or_path: WASM_URL });
+    wasmReadyPromise = (async () => {
+      const verifiedBytes = await fetchAndVerifyWasmBytes(WASM_URL);
+      await initBarkWasm({ module_or_path: verifiedBytes });
+    })().catch((err) => {
+      wasmReadyPromise = null;
+      throw err;
+    });
   }
   await wasmReadyPromise;
 }
@@ -64,6 +86,7 @@ export class RealBarkSession {
     this.config = null;
     this.connectedServer = true;
     this.lastSyncAt = null;
+    this._cachedOnchainAddress = '';
     this._lifecycleQueue = Promise.resolve();
   }
 
@@ -73,13 +96,23 @@ export class RealBarkSession {
     return next;
   }
 
-  open({ network = 'Signet', mnemonic, autoRefreshStrategy = 'delegated', customServer = null, customEsplora = null }) {
+  open({
+    network = 'Signet',
+    mnemonic,
+    autoRefreshStrategy = 'delegated',
+    customServer = null,
+    customEsplora = null,
+    savedOnchainAddress = '',
+  }) {
     return this._serialize(async () => {
       await ensureWasmInitialized();
       await this._closeUnlocked();
 
       const preset = NETWORK_PRESETS[network] || NETWORK_PRESETS.Signet;
       this.network = preset.network;
+      this._cachedOnchainAddress = isValidOnchainAddressForNetwork(savedOnchainAddress, this.network)
+        ? savedOnchainAddress.trim()
+        : '';
       const seedPhrase = mnemonic.trim();
       this.config = {
         serverAddress: customServer || preset.serverAddress,
@@ -146,6 +179,7 @@ export class RealBarkSession {
     const oc = this.onchain;
     this.wallet = null;
     this.onchain = null;
+    this._cachedOnchainAddress = '';
 
     if (w) {
       try {
@@ -174,6 +208,23 @@ export class RealBarkSession {
 
   close() {
     return this._serialize(() => this._closeUnlocked());
+  }
+
+  /**
+   * Cache active BDK on-chain address across polls to prevent BIP-86 gap-limit exhaustion (R2-01).
+   */
+  async getOrCreateOnchainAddress({ forceNew = false } = {}) {
+    if (!this.onchain) return '';
+    if (!forceNew && this._cachedOnchainAddress) {
+      return this._cachedOnchainAddress;
+    }
+    try {
+      const addr = await this.onchain.newAddress();
+      if (addr) this._cachedOnchainAddress = addr;
+      return this._cachedOnchainAddress;
+    } catch {
+      return this._cachedOnchainAddress || '';
+    }
   }
 
   async sync() {
@@ -217,7 +268,7 @@ export class RealBarkSession {
       this.wallet.getNextRequiredRefreshBlockheight().catch(() => null),
       this.wallet.getFirstExpiringVtxoBlockheight().catch(() => null),
       this.wallet.peekAddress(0).catch(() => this.wallet.newAddress().catch(() => '')),
-      this.onchain ? this.onchain.newAddress().catch(() => '') : Promise.resolve(''),
+      this.getOrCreateOnchainAddress(),
     ]);
 
     return {
@@ -245,7 +296,7 @@ export class RealBarkSession {
 
   async createUnifiedReceive(amountSats = 0, onchainAddrOverride = null) {
     if (!this.wallet) throw new Error('Wallet not open');
-    const l1Addr = onchainAddrOverride || (this.onchain ? await this.onchain.newAddress() : undefined);
+    const l1Addr = onchainAddrOverride || (await this.getOrCreateOnchainAddress()) || undefined;
     const opts = {
       ark: true,
       lightning: amountSats > 0,

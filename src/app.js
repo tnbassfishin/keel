@@ -14,14 +14,14 @@ import {
   saveLocalExitSnapshot,
   getLocalExitSnapshot,
 } from './vault-storage.js';
-import { WatchtowerClient } from './watchtower-client.js';
+import { WatchtowerClient, validateWatchtowerBaseUrl } from './watchtower-client.js';
 import {
   BARK_CONSTANTS,
   encryptRecoveryCapsule,
   decryptRecoveryCapsule,
   scanDestinationSafety,
   deriveVaultIdFromSecret,
-  generateSessionAesKey,
+  deriveLocalExitAesKey,
   parseStrictSatoshis,
   isValidOnchainAddressForNetwork,
   escapeHtml,
@@ -41,6 +41,7 @@ const defaultWatchtowerUrl = isStaticGithubPages ? '' : '/watchtower-api';
 const watchtower = new WatchtowerClient(defaultWatchtowerUrl || '/watchtower-api');
 const AUTO_LOCK_IDLE_MS = 15 * 60 * 1000; // 15-minute idle vault auto-lock
 const PRICE_REFRESH_MS = 5 * 60 * 1000; // 5-minute background BTC/USD refresh
+const UNLOCK_BACKOFF_STEPS_MS = [500, 1500, 3000, 5000];
 
 const initialCachedRate = loadCachedBtcUsdRate();
 
@@ -54,7 +55,7 @@ const appState = {
   snapshot: null,
   selectedVtxoId: null,
   watchtowerVaultId: '',
-  sessionAesKey: null, // non-extractable WebCrypto key for encrypted local exit snapshots (F-02)
+  sessionAesKey: null, // deterministic HKDF non-extractable key for encrypted local exit snapshots (R2-06)
   btcUsd: initialCachedRate
     ? { rate: initialCachedRate.rate, status: 'cached', source: initialCachedRate.source, updatedAt: initialCachedRate.updatedAt }
     : { rate: BARK_CONSTANTS.BTC_USD_RATE, status: 'fallback', source: 'static', updatedAt: 0 },
@@ -71,6 +72,7 @@ const appState = {
   },
   lastReceiveData: null,
   verifiedSendIntent: null, // frozen snapshot of validated send tuple (F-03)
+  scannedQrAmountSats: null, // tracks BIP-321 query ?amount= to detect conflicts with BOLT11 (R2-03)
   pendingColdOffboardAddr: '',
   settings: {
     homoglyphGuard: true,
@@ -79,6 +81,7 @@ const appState = {
     hotCapSat: 2000000,
     coldAddress: '',
     watchtowerUrl: defaultWatchtowerUrl,
+    cachedOnchainAddresses: {},
   },
 };
 
@@ -90,8 +93,13 @@ let autoSyncTimer = null;
 let priceTimer = null;
 let idleLockTimer = null;
 let sendEvalSeq = 0; // monotonic sequence ID to eliminate async parse races (F-03)
+let unlockFailCount = 0; // progressive client-side passphrase backoff (R2-07)
 let transientSeedWords = null; // only populated while Seed Checkup modal is open, wiped on close (F-02)
 const pendingUndoTimers = new Set();
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function cancelAllPendingUndoTimers() {
   for (const t of pendingUndoTimers) {
@@ -237,6 +245,11 @@ function openModal(id) {
 function closeModal(id) {
   document.getElementById(id).classList.remove('open');
   if (id === 'modal-qr-scanner') qrScanner.stop();
+  if (id === 'modal-send') {
+    appState.scannedQrAmountSats = null;
+    const amtEl = document.getElementById('send-amount');
+    if (amtEl) amtEl.readOnly = false;
+  }
   if (id === 'modal-seed') clearTransientSeedModal();
   if (id === 'modal-capsule') {
     const vp = document.getElementById('capsule-vault-pass');
@@ -733,19 +746,40 @@ async function openLiveSession({ mnemonic, watchtowerSecret, network, seedVerifi
   appState.network = network;
   appState.seedVerified = seedVerified;
   appState.capsuleExported = capsuleExported;
-  appState.settings = { ...appState.settings, ...settings };
-  appState.sessionAesKey = await generateSessionAesKey();
+  appState.settings = {
+    ...appState.settings,
+    ...settings,
+    cachedOnchainAddresses: { ...(appState.settings.cachedOnchainAddresses || {}), ...(settings.cachedOnchainAddresses || {}) },
+  };
+  // R2-06: Deterministic non-extractable HKDF key so encrypted local exit snapshots remain readable across reloads
+  appState.sessionAesKey = await deriveLocalExitAesKey(watchtowerSecret);
 
-  // F-01: Use secret 256-bit random token & unguessable vaultId (never public fingerprint/xpub)
-  watchtower.setBaseUrl(appState.settings.watchtowerUrl);
+  // F-01 / R2-02: Validate Watchtower URL strictly before setting & use random 256-bit bearer secret
+  try {
+    watchtower.setBaseUrl(appState.settings.watchtowerUrl);
+  } catch {
+    appState.settings.watchtowerUrl = '';
+    watchtower.setBaseUrl('');
+  }
   watchtower.setAuthToken(watchtowerSecret);
   appState.watchtowerVaultId = await deriveVaultIdFromSecret(watchtowerSecret);
 
+  // R2-01: Reuse persisted BDK on-chain address to avoid exhausting BIP-86 gap limit across reloads
+  const savedOnchainAddress = appState.settings.cachedOnchainAddresses?.[network] || '';
   appState.snapshot = await session.open({
     network,
     mnemonic,
     autoRefreshStrategy: 'delegated',
+    savedOnchainAddress,
   });
+
+  if (appState.snapshot?.onchainAddress && appState.snapshot.onchainAddress !== savedOnchainAddress) {
+    appState.settings.cachedOnchainAddresses = {
+      ...(appState.settings.cachedOnchainAddresses || {}),
+      [network]: appState.snapshot.onchainAddress,
+    };
+    await updateVaultMeta({ settings: appState.settings });
+  }
 
   appState.unlocked = true;
   resetIdleAutoLock();
@@ -842,12 +876,26 @@ async function evaluateSendForm() {
     if (mySeq !== sendEvalSeq) return; // drop stale async resolution (F-03)
 
     const option = parsed.defaultOption || parsed.options?.find((o) => !o.errors || o.errors.length === 0) || parsed.options?.[0];
-    if (parsed.amountSats && !amtInput.value.trim()) {
+    const hasFixedInvoiceAmt = Number.isSafeInteger(parsed.amountSats) && parsed.amountSats > 0;
+    if (hasFixedInvoiceAmt) {
+      // R2-03: Detect BIP-321 ?amount= mismatch against embedded invoice amount
+      if (appState.scannedQrAmountSats && appState.scannedQrAmountSats !== parsed.amountSats) {
+        amtInput.value = String(parsed.amountSats);
+        amtInput.readOnly = true;
+        fb.innerHTML = `<div class="callout danger"><strong>Conflicting Payment Amounts Blocked</strong><span>QR query requested ${appState.scannedQrAmountSats.toLocaleString('en-US')} sats, but the embedded invoice specifies ${parsed.amountSats.toLocaleString('en-US')} sats. Verify directly with the recipient.</span></div>`;
+        document.getElementById('send-rail-label').textContent = 'Conflict';
+        document.getElementById('send-fee-label').textContent = '—';
+        btnLabel.textContent = 'Amount Conflict Blocked';
+        return;
+      }
       amtInput.value = String(parsed.amountSats);
+      amtInput.readOnly = true;
+    } else {
+      amtInput.readOnly = false;
     }
 
     const rawAmtStr = amtInput.value.trim();
-    const parsedInputAmt = rawAmtStr ? parseStrictSatoshis(rawAmtStr) : parsed.amountSats || null;
+    const parsedInputAmt = hasFixedInvoiceAmt ? parsed.amountSats : rawAmtStr ? parseStrictSatoshis(rawAmtStr) : null;
     const methodType = option?.method?.type || 'unknown';
     document.getElementById('send-rail-label').textContent = methodType.toUpperCase();
 
@@ -1059,7 +1107,7 @@ function bindEvents() {
     }
   });
 
-  // Unlock Existing Encrypted Vault
+  // Unlock Existing Encrypted Vault (with progressive backoff on failures — R2-07)
   document.getElementById('btn-unlock-vault').addEventListener('click', async () => {
     const passEl = document.getElementById('unlock-passphrase');
     const pass = passEl.value;
@@ -1069,9 +1117,14 @@ function bindEvents() {
     try {
       status.textContent = 'Decrypting IndexedDB vault...';
       const unlocked = await unlockEncryptedVault(pass);
+      unlockFailCount = 0;
       passEl.value = '';
       await openLiveSession(unlocked);
     } catch (err) {
+      unlockFailCount += 1;
+      const delayMs = UNLOCK_BACKOFF_STEPS_MS[Math.min(unlockFailCount - 1, UNLOCK_BACKOFF_STEPS_MS.length - 1)];
+      status.textContent = `${err.message} (wait ${(delayMs / 1000).toFixed(1)}s)`;
+      await sleepMs(delayMs);
       status.textContent = err.message;
     } finally {
       btn.disabled = false;
@@ -1194,6 +1247,7 @@ function bindEvents() {
   });
   const invalidateAndDebounceSend = () => {
     appState.verifiedSendIntent = null;
+    appState.scannedQrAmountSats = null;
     document.getElementById('btn-confirm-send').disabled = true;
     clearTimeout(parseDebounce);
     parseDebounce = setTimeout(evaluateSendForm, 180);
@@ -1209,6 +1263,7 @@ function bindEvents() {
       const amtEl = document.getElementById('send-amount');
       const noteEl = document.getElementById('send-note');
       destEl.value = parsed.destination;
+      appState.scannedQrAmountSats = parsed.amountSats || null;
       if (parsed.amountSats) amtEl.value = String(parsed.amountSats);
       if (parsed.note) noteEl.value = parsed.note;
       closeModal('modal-qr-scanner');
@@ -1372,9 +1427,16 @@ function bindEvents() {
     }
   });
 
-  // Watchtower inline connect, sync & local/remote verification
+  // Watchtower inline connect, sync & local/remote verification (HTTPS-enforced — R2-02)
   document.getElementById('btn-connect-watchtower').addEventListener('click', async () => {
-    const url = document.getElementById('inline-watchtower-url').value.trim();
+    const rawUrl = document.getElementById('inline-watchtower-url').value.trim();
+    let url = '';
+    try {
+      url = validateWatchtowerBaseUrl(rawUrl);
+    } catch (err) {
+      showToast(err.message);
+      return;
+    }
     appState.settings.watchtowerUrl = url;
     document.getElementById('input-watchtower-url').value = url;
     await updateVaultMeta({ settings: appState.settings });
@@ -1487,14 +1549,23 @@ function bindEvents() {
   document.getElementById('btn-decrypt-seed').addEventListener('click', async () => {
     const passEl = document.getElementById('seed-unlock-pass');
     const errEl = document.getElementById('seed-unlock-error');
+    const btn = document.getElementById('btn-decrypt-seed');
     const pass = passEl.value;
     errEl.textContent = '';
+    btn.disabled = true;
     try {
       const unlocked = await unlockEncryptedVault(pass);
+      unlockFailCount = 0;
       passEl.value = '';
       renderDecryptedSeed(unlocked.mnemonic.split(/\s+/).filter(Boolean));
     } catch (err) {
+      unlockFailCount += 1;
+      const delayMs = UNLOCK_BACKOFF_STEPS_MS[Math.min(unlockFailCount - 1, UNLOCK_BACKOFF_STEPS_MS.length - 1)];
+      errEl.textContent = `${err.message} (wait ${(delayMs / 1000).toFixed(1)}s)`;
+      await sleepMs(delayMs);
       errEl.textContent = err.message;
+    } finally {
+      btn.disabled = false;
     }
   });
   document.getElementById('btn-toggle-seed').addEventListener('click', () => {
@@ -1547,15 +1618,23 @@ function bindEvents() {
 
   // Settings persistence
   const persistSettings = async () => {
+    const wtInput = document.getElementById('input-watchtower-url');
+    const rawWt = wtInput.value.trim();
+    let safeWt = appState.settings.watchtowerUrl;
+    try {
+      safeWt = validateWatchtowerBaseUrl(rawWt);
+    } catch (err) {
+      showToast(err.message);
+      wtInput.value = appState.settings.watchtowerUrl || '';
+      return;
+    }
     appState.settings.homoglyphGuard = document.getElementById('toggle-homoglyph').checked;
     appState.settings.undoBuffer = document.getElementById('toggle-undo-buffer').checked;
     appState.settings.cooloffThresholdSat = parseStrictSatoshis(document.getElementById('input-cooloff-sats').value) || 100000;
     appState.settings.hotCapSat = parseStrictSatoshis(document.getElementById('input-hot-cap').value) || 2000000;
     appState.settings.coldAddress = document.getElementById('input-cold-addr').value.trim();
-    appState.settings.watchtowerUrl = document.getElementById('input-watchtower-url').value.trim();
-    if (appState.settings.watchtowerUrl) {
-      watchtower.setBaseUrl(appState.settings.watchtowerUrl);
-    }
+    appState.settings.watchtowerUrl = safeWt;
+    watchtower.setBaseUrl(safeWt);
     await updateVaultMeta({ settings: appState.settings });
     await syncWatchtower();
   };

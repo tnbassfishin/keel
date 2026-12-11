@@ -5,7 +5,8 @@
  * - Strictly NEVER caches cross-origin requests, Watchtower API calls, or non-GET requests
  */
 
-const CACHE_NAME = 'keel-shell-v1';
+const WASM_HASH_PREFIX = 'b0d70f9e2f81';
+const CACHE_NAME = `keel-shell-${WASM_HASH_PREFIX}`;
 
 const PRECACHE_REL_PATHS = [
   '',
@@ -16,7 +17,7 @@ const PRECACHE_REL_PATHS = [
   'keel-icon-192.png',
   'keel-icon-512.png',
   'apple-touch-icon.png',
-  'bark_ffi_wasm_bg.wasm',
+  `bark_ffi_wasm_bg.wasm?v=${WASM_HASH_PREFIX}`,
 ];
 
 function scopeUrl(rel) {

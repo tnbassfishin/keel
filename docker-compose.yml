@@ -10,6 +10,8 @@ services:
       - ALL
     ports:
       - "127.0.0.1:8787:8787"
+    environment:
+      - TRUST_PROXY=1
     volumes:
       - watchtower_data:/data
 
