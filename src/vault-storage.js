@@ -17,6 +17,7 @@ const DB_NAME = 'bark_zero_loss_secure_vault_v1';
 const STORE_NAME = 'vaults';
 const VAULT_RECORD_KEY = 'primary_vault';
 const LOCAL_EXIT_KEY = 'local_exit_snapshot_enc';
+const CONTACTS_KEY = 'encrypted_contacts_v1';
 
 const BARK_INDEXED_DBS = [
   'bark-zl-ark-signet',
@@ -173,20 +174,21 @@ export async function unlockEncryptedVault(passphrase) {
   };
 }
 
-/** Clear Bark/BDK IndexedDB stores and cached local exit snapshots without removing primary_vault (R3-01) */
+/** Clear Bark/BDK IndexedDB stores, cached local exit snapshots, and encrypted contacts (R3-01, v1.1) */
 export async function clearBarkWasmDatabases() {
   await idbDelete(LOCAL_EXIT_KEY);
   await idbDelete('local_exit_snapshot'); // clean up any legacy plaintext snapshot
+  await idbDelete(CONTACTS_KEY);
   await Promise.all(BARK_INDEXED_DBS.map(deleteDatabase));
 }
 
-/** Complete wipe: clears Keel vault, encrypted exit snapshots, and all Bark/BDK IndexedDB stores (F-10) */
+/** Complete wipe: clears Keel vault, encrypted exit snapshots, contacts, and all Bark/BDK IndexedDB stores (F-10) */
 export async function clearEncryptedVault() {
   await idbDelete(VAULT_RECORD_KEY);
   await clearBarkWasmDatabases();
 }
 
-/** Store pre-signed exit snapshot encrypted at rest with the non-extractable session AES key (F-02) */
+/** Store pre-signed exit snapshot encrypted at rest with the non-extractable HKDF key (F-02, R2-06) */
 export async function saveLocalExitSnapshot(bundle, sessionAesKey) {
   await idbDelete('local_exit_snapshot'); // remove any legacy plaintext entry
   if (!sessionAesKey) return;
@@ -208,5 +210,30 @@ export async function getLocalExitSnapshot(sessionAesKey) {
     return await decryptWithSessionKey(sessionAesKey, rec.encrypted);
   } catch {
     return null;
+  }
+}
+
+/** Store Contact Book encrypted at rest in IndexedDB (zero plaintext addresses/names on disk — v1.1) */
+export async function saveEncryptedContacts(contacts, sessionAesKey) {
+  if (!sessionAesKey || !Array.isArray(contacts)) return;
+  const cleaned = contacts.slice(0, 100).map((c) => ({
+    id: String(c.id || ''),
+    name: String(c.name || '').trim().slice(0, 60),
+    address: String(c.address || '').trim().slice(0, 512),
+    note: String(c.note || '').trim().slice(0, 120),
+    createdAt: c.createdAt || new Date().toISOString(),
+  }));
+  const encrypted = await encryptWithSessionKey(sessionAesKey, cleaned);
+  await idbPut(CONTACTS_KEY, { encrypted, count: cleaned.length, updatedAt: new Date().toISOString() });
+}
+
+export async function getEncryptedContacts(sessionAesKey) {
+  const rec = await idbGet(CONTACTS_KEY);
+  if (!rec || !rec.encrypted || !sessionAesKey) return [];
+  try {
+    const list = await decryptWithSessionKey(sessionAesKey, rec.encrypted);
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
   }
 }

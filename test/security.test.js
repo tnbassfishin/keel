@@ -20,6 +20,8 @@ import {
   parseStrictSatoshis,
   isValidOnchainAddressForNetwork,
   verifyBech32Address,
+  matchSavedContacts,
+  validateRemoteServiceUrl,
   formatAmount,
 } from '../src/zero-loss-engine.js';
 import {
@@ -30,7 +32,7 @@ import {
 } from '../watchtower/server.js';
 import { WatchtowerClient, validateWatchtowerBaseUrl } from '../src/watchtower-client.js';
 import { parseScannedPaymentPayload, decodeQrFromImageFile } from '../src/qr-scanner.js';
-import { fetchLiveBtcUsdRate, isValidBtcUsdRate } from '../src/price-feed.js';
+import { fetchLiveBtcUsdRate, isValidBtcUsdRate, getRateForCurrency } from '../src/price-feed.js';
 
 const VALID_TX_HEX_WAVE0 = '02000000' + 'ab'.repeat(80);
 const VALID_TX_HEX_WAVE1 = '02000000' + 'cd'.repeat(80);
@@ -804,6 +806,61 @@ describe('Third-Pass Security Audit Regressions (R3-01..R3-06)', () => {
     assert.ok(appSrc.includes('MAX_CAPSULE_FILE_BYTES'));
   });
 });
+
+describe('Keel v1.1 — Multi-Currency, Encrypted Contacts, Custom Servers & Paper Backup', () => {
+  it('supports 7 fiat currencies from mempool.space and formats symbols & decimals accurately', async () => {
+    const memStore = new Map();
+    const mockStorage = { getItem: (k) => memStore.get(k) ?? null, setItem: (k, v) => memStore.set(k, v) };
+    const priceState = await fetchLiveBtcUsdRate({
+      storage: mockStorage,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ USD: 90000, EUR: 83000, GBP: 71000, CAD: 124000, CHF: 79000, AUD: 138000, JPY: 13950000 }),
+          { status: 200 }
+        ),
+    });
+
+    assert.equal(getRateForCurrency(priceState, 'EUR').rate, 83000);
+    assert.equal(getRateForCurrency(priceState, 'JPY').rate, 13950000);
+    assert.equal(formatAmount(100_000_000, 'usd', 83000, 'EUR'), '~€83,000.00');
+    assert.equal(formatAmount(100_000_000, 'usd', 79000, 'CHF'), '~CHF 79,000.00');
+    assert.equal(formatAmount(100_000_000, 'usd', 13950000, 'JPY'), '~¥13,950,000');
+  });
+
+  it('matches trusted contacts and flags 1-2 char typosquatted Lightning Addresses', () => {
+    const contacts = [
+      { id: 'c1', name: 'Alice', address: 'alice@second.tech' },
+      { id: 'c2', name: 'Cold Vault', address: 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx' },
+    ];
+
+    const exact = matchSavedContacts('ALICE@second.tech', contacts);
+    assert.equal(exact.match?.name, 'Alice');
+    assert.equal(exact.lookalike, null);
+
+    const typo = matchSavedContacts('al1ce@second.tech', contacts);
+    assert.equal(typo.match, null);
+    assert.equal(typo.lookalike?.name, 'Alice');
+
+    const unrelated = matchSavedContacts('bob@otherdomain.org', contacts);
+    assert.equal(unrelated.match, null);
+    assert.equal(unrelated.lookalike, null);
+  });
+
+  it('enforces HTTPS or loopback HTTP on custom Ark & Esplora endpoints and cleans up print backup sheet', () => {
+    assert.equal(validateRemoteServiceUrl('https://ark.mynode.org/', 'Ark'), 'https://ark.mynode.org');
+    assert.equal(validateRemoteServiceUrl('http://127.0.0.1:3535/', 'Ark'), 'http://127.0.0.1:3535');
+    assert.equal(validateRemoteServiceUrl('', 'Ark'), '');
+
+    assert.throws(() => validateRemoteServiceUrl('http://ark.remote.org', 'Ark'), /HTTPS/);
+    assert.throws(() => validateRemoteServiceUrl('https://user:pass@ark.mynode.org', 'Ark'), /credentials/);
+    assert.throws(() => validateRemoteServiceUrl('javascript:alert(1)', 'Ark'), /HTTPS/);
+
+    const appSrc = fs.readFileSync(path.resolve('src/app.js'), 'utf8');
+    assert.ok(appSrc.includes("window.addEventListener('afterprint', clearPrintBackupSheet)"));
+    assert.ok(appSrc.includes('clearPrintBackupSheet();'));
+  });
+});
+
 
 
 

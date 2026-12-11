@@ -235,4 +235,52 @@ describe('Keel Headless Browser E2E Suite', () => {
     assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`);
     await context.close();
   });
+
+  it('switches display currency to EUR, saves a contact to Encrypted Contact Book, and rejects non-HTTPS custom servers (v1.1)', async () => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.route('https://mempool.space/api/v1/prices', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'Access-Control-Allow-Origin': '*' },
+        body: JSON.stringify({ USD: 91234, EUR: 84500, GBP: 72000, JPY: 14100000 }),
+      });
+    });
+
+    await page.goto(baseUrl, { waitUntil: 'networkidle' });
+    await page.evaluate(() => {
+      document.getElementById('vault-gate').classList.remove('open');
+    });
+
+    // Navigate to Network & Vault tab
+    await page.click('[data-view="connect"]');
+
+    // 1. Switch Display Fiat Currency to EUR -> Hero fiat toggle updates to EUR
+    await page.selectOption('#select-fiat-currency', 'EUR');
+    assert.equal(await page.textContent('#unit-fiat-btn'), 'EUR');
+    assert.match(await page.textContent('#settings-price-feed'), /€84,500\/BTC \(EUR\)/);
+
+    // 2. Add a contact to Encrypted Contact Book -> renders in list & Send modal 1-tap chip
+    await page.fill('#contact-name', 'Alice');
+    await page.fill('#contact-address', 'alice@second.tech');
+    await page.click('#btn-add-contact');
+    assert.equal(await page.textContent('#contacts-count-pill'), '1 Saved');
+    assert.match(await page.textContent('#contacts-list'), /Alice/);
+    assert.match(await page.textContent('#send-contacts-bar'), /@ Alice/);
+
+    // 3. Reject non-HTTPS remote custom Ark server
+    await page.fill('#input-custom-ark', 'http://evil.example.com');
+    await page.click('#btn-save-custom-servers');
+    await page.waitForFunction(
+      () => document.getElementById('toast-tray').textContent.includes('must use HTTPS'),
+      { timeout: 3000 }
+    );
+
+    assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`);
+    await context.close();
+  });
 });

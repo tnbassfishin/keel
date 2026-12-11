@@ -373,18 +373,114 @@ export function isValidOnchainAddressForNetwork(address, network) {
   return /^[mn2][a-km-zA-HJ-NP-Z1-9]{25,34}$/.test(addr);
 }
 
-/** Format satoshis cleanly according to user display preference */
-export function formatAmount(sats, unit = 'sats', btcUsdRate = BARK_CONSTANTS.BTC_USD_RATE) {
+export const SUPPORTED_FIAT_CURRENCIES = {
+  USD: { symbol: '$', decimals: 2, label: 'USD — US Dollar' },
+  EUR: { symbol: '€', decimals: 2, label: 'EUR — Euro' },
+  GBP: { symbol: '£', decimals: 2, label: 'GBP — British Pound' },
+  CAD: { symbol: 'CA$', decimals: 2, label: 'CAD — Canadian Dollar' },
+  CHF: { symbol: 'CHF ', decimals: 2, label: 'CHF — Swiss Franc' },
+  AUD: { symbol: 'A$', decimals: 2, label: 'AUD — Australian Dollar' },
+  JPY: { symbol: '¥', decimals: 0, label: 'JPY — Japanese Yen' },
+};
+
+function levenshteinDistance(a, b) {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let diag = prev[0];
+    prev[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const temp = prev[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + cost);
+      diag = temp;
+    }
+  }
+  return prev[b.length];
+}
+
+/**
+ * Compare a send destination against the user's encrypted Contact Book (v1.1):
+ * - Returns { match } on exact match
+ * - Returns { lookalike } if a Lightning Address or short handle is within edit distance 1..2 of a saved contact
+ */
+export function matchSavedContacts(rawDest, contacts = []) {
+  const dest = String(rawDest || '').trim();
+  const lower = dest.toLowerCase();
+  if (!dest || !Array.isArray(contacts) || contacts.length === 0) {
+    return { match: null, lookalike: null };
+  }
+
+  for (const c of contacts) {
+    const addr = String(c?.address || '').trim();
+    if (!addr) continue;
+    if (addr.toLowerCase() === lower) {
+      return { match: c, lookalike: null };
+    }
+  }
+
+  // Flag close look-alike Lightning Addresses (edit distance 1..2) to catch subtle typosquatting
+  if (lower.includes('@')) {
+    for (const c of contacts) {
+      const addr = String(c?.address || '').trim().toLowerCase();
+      if (!addr.includes('@')) continue;
+      if (Math.abs(addr.length - lower.length) > 2) continue;
+      const dist = levenshteinDistance(lower, addr);
+      if (dist > 0 && dist <= 2) {
+        return { match: null, lookalike: c };
+      }
+    }
+  }
+
+  return { match: null, lookalike: null };
+}
+
+/** Format satoshis cleanly according to user display preference & active fiat currency */
+export function formatAmount(sats, unit = 'sats', fiatRate = BARK_CONSTANTS.BTC_USD_RATE, fiatCode = 'USD') {
   const n = Math.round(Number(sats) || 0);
   if (unit === 'btc') {
     return `${(n / 1e8).toFixed(8)} BTC`;
   }
-  if (unit === 'usd') {
-    const rate = Number.isFinite(Number(btcUsdRate)) && Number(btcUsdRate) > 0
-      ? Number(btcUsdRate)
+  if (unit === 'usd' || unit === 'fiat') {
+    const meta = SUPPORTED_FIAT_CURRENCIES[fiatCode] || SUPPORTED_FIAT_CURRENCIES.USD;
+    const rate = Number.isFinite(Number(fiatRate)) && Number(fiatRate) > 0
+      ? Number(fiatRate)
       : BARK_CONSTANTS.BTC_USD_RATE;
-    const usd = (n / 1e8) * rate;
-    return `~$${usd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const val = (n / 1e8) * rate;
+    return `~${meta.symbol}${val.toLocaleString('en-US', {
+      minimumFractionDigits: meta.decimals,
+      maximumFractionDigits: meta.decimals,
+    })}`;
   }
   return `${n.toLocaleString('en-US')} sats`;
+}
+
+/**
+ * Validate custom Ark or Esplora server URLs (v1.1):
+ * - Empty string allowed (uses network default)
+ * - Remote URLs must use HTTPS; localhost/127.0.0.1 allowed over HTTP for local regtest/dev nodes
+ * - Rejects embedded credentials and non-HTTP(S) schemes
+ */
+export function validateRemoteServiceUrl(rawUrl, label = 'Server URL') {
+  const cleaned = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!cleaned) return '';
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error(`${label} is not a valid URL.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} must not embed credentials.`);
+  }
+  const isLoopback =
+    parsed.hostname === '127.0.0.1' ||
+    parsed.hostname === 'localhost' ||
+    parsed.hostname === '[::1]';
+  if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLoopback)) {
+    return cleaned;
+  }
+  throw new Error(`${label} must use HTTPS (or http://127.0.0.1 for local nodes).`);
 }

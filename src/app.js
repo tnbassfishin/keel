@@ -14,10 +14,13 @@ import {
   clearBarkWasmDatabases,
   saveLocalExitSnapshot,
   getLocalExitSnapshot,
+  saveEncryptedContacts,
+  getEncryptedContacts,
 } from './vault-storage.js';
 import { WatchtowerClient, validateWatchtowerBaseUrl } from './watchtower-client.js';
 import {
   BARK_CONSTANTS,
+  SUPPORTED_FIAT_CURRENCIES,
   encryptRecoveryCapsule,
   decryptRecoveryCapsule,
   scanDestinationSafety,
@@ -25,6 +28,8 @@ import {
   deriveLocalExitAesKey,
   parseStrictSatoshis,
   isValidOnchainAddressForNetwork,
+  matchSavedContacts,
+  validateRemoteServiceUrl,
   escapeHtml,
   formatAmount,
 } from './zero-loss-engine.js';
@@ -33,7 +38,7 @@ import {
   parseScannedPaymentPayload,
   decodeQrFromImageFile,
 } from './qr-scanner.js';
-import { fetchLiveBtcUsdRate, loadCachedBtcUsdRate } from './price-feed.js';
+import { fetchLiveBtcUsdRate, loadCachedFiatRates, getRateForCurrency } from './price-feed.js';
 
 const session = new RealBarkSession();
 const qrScanner = new QrCameraScanner();
@@ -41,11 +46,12 @@ const isStaticGithubPages = typeof window !== 'undefined' && window.location.hos
 const defaultWatchtowerUrl = isStaticGithubPages ? '' : '/watchtower-api';
 const watchtower = new WatchtowerClient(defaultWatchtowerUrl || '/watchtower-api');
 const AUTO_LOCK_IDLE_MS = 15 * 60 * 1000; // 15-minute idle vault auto-lock
-const PRICE_REFRESH_MS = 5 * 60 * 1000; // 5-minute background BTC/USD refresh
+const PRICE_REFRESH_MS = 5 * 60 * 1000; // 5-minute background multi-currency refresh
 const UNLOCK_BACKOFF_STEPS_MS = [500, 1500, 3000, 5000];
 const MAX_CAPSULE_FILE_BYTES = 5 * 1024 * 1024; // 5 MB max capsule JSON import (R3-05)
 
-const initialCachedRate = loadCachedBtcUsdRate();
+const initialCachedRates = loadCachedFiatRates();
+const savedFiatPref = localStorage.getItem('keel_fiat_currency') || 'USD';
 
 const appState = {
   theme: localStorage.getItem('bark_theme') || 'light',
@@ -57,10 +63,11 @@ const appState = {
   snapshot: null,
   selectedVtxoId: null,
   watchtowerVaultId: '',
-  sessionAesKey: null, // deterministic HKDF non-extractable key for encrypted local exit snapshots (R2-06)
-  btcUsd: initialCachedRate
-    ? { rate: initialCachedRate.rate, status: 'cached', source: initialCachedRate.source, updatedAt: initialCachedRate.updatedAt }
-    : { rate: BARK_CONSTANTS.BTC_USD_RATE, status: 'fallback', source: 'static', updatedAt: 0 },
+  sessionAesKey: null, // deterministic HKDF non-extractable key for encrypted local exit snapshots & contacts (R2-06, v1.1)
+  contacts: [], // decrypted in-memory only while unlocked, stored encrypted in IndexedDB (v1.1)
+  btcUsd: initialCachedRates
+    ? { rates: initialCachedRates.rates, rate: initialCachedRates.rate, status: 'cached', source: initialCachedRates.source, updatedAt: initialCachedRates.updatedAt }
+    : { rates: { USD: BARK_CONSTANTS.BTC_USD_RATE }, rate: BARK_CONSTANTS.BTC_USD_RATE, status: 'fallback', source: 'static', updatedAt: 0 },
   pwaStatus: 'Checking...',
   watchtowerStatus: {
     mode: 'local', // 'local' | 'remote' | 'remote-error'
@@ -83,6 +90,9 @@ const appState = {
     hotCapSat: 2000000,
     coldAddress: '',
     watchtowerUrl: defaultWatchtowerUrl,
+    fiatCurrency: SUPPORTED_FIAT_CURRENCIES[savedFiatPref] ? savedFiatPref : 'USD',
+    customServer: '',
+    customEsplora: '',
     cachedOnchainAddresses: {},
   },
 };
@@ -125,8 +135,76 @@ function cancelAllPendingUndoTimers() {
   pendingUndoTimers.clear();
 }
 
+function clearPrintBackupSheet() {
+  const sheet = document.getElementById('print-backup-sheet');
+  if (sheet) sheet.innerHTML = '';
+}
+
+function printSwissBackupSheet() {
+  if (!transientSeedWords || transientSeedWords.length < 12) {
+    showToast('Unlock your 12-word phrase first to print a backup sheet.');
+    return;
+  }
+  const sheet = document.getElementById('print-backup-sheet');
+  if (!sheet) return;
+
+  const snap = appState.snapshot;
+  const fingerprint = snap?.fingerprint || '—';
+  const xpub = snap?.debugInfo?.vtxoXpub || '—';
+  const wtVaultId = appState.watchtowerVaultId || '—';
+  const today = new Date().toISOString().slice(0, 10);
+
+  sheet.innerHTML = `
+    <div class="print-header">
+      <div>
+        <div style="font-size:10px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;margin-bottom:4px;">KEEL ZERO-LOSS BITCOIN VAULT</div>
+        <h1 class="print-title">Self-Custodial Paper Recovery Sheet</h1>
+      </div>
+      <div style="text-align:right;font-family:var(--font-mono);font-size:11px;">
+        <div>NETWORK: ${escapeHtml(appState.network.toUpperCase())}</div>
+        <div>DATE: ${escapeHtml(today)}</div>
+      </div>
+    </div>
+    <div class="print-meta-grid">
+      <div class="print-meta-cell">
+        <div class="print-meta-label">Master Fingerprint</div>
+        <div style="font-family:var(--font-mono);font-weight:700;">${escapeHtml(fingerprint)}</div>
+      </div>
+      <div class="print-meta-cell">
+        <div class="print-meta-label">Watchtower Vault ID (Public Handle)</div>
+        <div style="font-family:var(--font-mono);word-break:break-all;">${escapeHtml(wtVaultId)}</div>
+      </div>
+      <div class="print-meta-cell" style="grid-column:1 / -1;">
+        <div class="print-meta-label">VTXO Extended Public Key (xpub)</div>
+        <div style="font-family:var(--font-mono);word-break:break-all;font-size:10px;">${escapeHtml(xpub)}</div>
+      </div>
+    </div>
+    <div style="font-size:10px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;margin-bottom:8px;">12-Word BIP-39 Recovery Phrase — Keep Offline &amp; Private</div>
+    <div class="print-seed-grid">
+      ${transientSeedWords
+        .map(
+          (w, i) =>
+            `<div class="print-seed-cell"><span class="print-seed-num">${String(i + 1).padStart(2, '0')}</span>${escapeHtml(w)}</div>`
+        )
+        .join('')}
+    </div>
+    <div class="print-meta-cell" style="margin-bottom:18px;">
+      <div class="print-meta-label">Vault Passphrase Reminder (Write by Hand Only — Never Printed Digitally)</div>
+      <div style="height:26px;border-bottom:1px dashed #000;"></div>
+    </div>
+    <div class="print-footer-note">
+      <strong>Recovery Instructions:</strong> Anyone with these 12 words can spend all Ark &amp; Layer 1 funds in this vault. Store in a fireproof, offline location. To recover, open Keel (or any standard Bark / BIP-86 BDK wallet), choose Restore, and enter the 12 words above or import your encrypted <code>.keelvault</code> capsule.
+    </div>
+  `;
+
+  window.print();
+  // Immediate fallback cleanup in case afterprint does not fire in headless/restricted browsers
+  setTimeout(clearPrintBackupSheet, 1500);
+}
+
 function clearTransientSeedModal() {
   transientSeedWords = null;
+  clearPrintBackupSheet();
   const grid = document.getElementById('seed-grid');
   const quiz = document.getElementById('seed-quiz-area');
   const passEl = document.getElementById('seed-unlock-pass');
@@ -157,6 +235,7 @@ async function lockAndClearSession() {
   clearTimeout(idleLockTimer);
   appState.unlocked = false;
   appState.sessionAesKey = null;
+  appState.contacts = [];
   appState.watchtowerVaultId = '';
   appState.verifiedSendIntent = null;
   watchtower.setAuthToken('');
@@ -178,7 +257,9 @@ async function refreshBtcUsdRate() {
 
 function formatPriceFeedSummary() {
   const p = appState.btcUsd;
-  const priceStr = `$${Number(p.rate).toLocaleString('en-US', { maximumFractionDigits: 0 })}/BTC`;
+  const { code, rate } = getRateForCurrency(p, appState.settings.fiatCurrency);
+  const meta = SUPPORTED_FIAT_CURRENCIES[code] || SUPPORTED_FIAT_CURRENCIES.USD;
+  const priceStr = `${meta.symbol}${Number(rate).toLocaleString('en-US', { maximumFractionDigits: 0 })}/BTC (${code})`;
   if (p.status === 'live') return `${priceStr} · live (${p.source})`;
   if (p.status === 'cached') return `${priceStr} · cached offline (${p.source})`;
   return `${priceStr} · static fallback`;
@@ -422,19 +503,22 @@ function renderAll() {
     ? `${snap.network} Ark Online`
     : 'Server Offline (L1 Safe)';
 
-  // Home Hero
-  const liveRate = appState.btcUsd.rate;
+  // Home Hero (v1.1 Multi-Currency)
+  const { code: fiatCode, rate: fiatRate } = getRateForCurrency(appState.btcUsd, appState.settings.fiatCurrency);
+  const fiatMeta = SUPPORTED_FIAT_CURRENCIES[fiatCode] || SUPPORTED_FIAT_CURRENCIES.USD;
+  const fiatUnitBtn = document.getElementById('unit-fiat-btn');
+  if (fiatUnitBtn) fiatUnitBtn.textContent = fiatCode;
   const rateSuffix =
     appState.btcUsd.status === 'live'
-      ? `USD · $${Math.round(liveRate).toLocaleString('en-US')}/BTC live`
+      ? `${fiatCode} · ${fiatMeta.symbol}${Math.round(fiatRate).toLocaleString('en-US')}/BTC live`
       : appState.btcUsd.status === 'cached'
-        ? `USD · $${Math.round(liveRate).toLocaleString('en-US')}/BTC cached`
-        : 'USD est.';
-  document.getElementById('hero-balance').textContent = formatAmount(combinedSats, appState.unit, liveRate);
+        ? `${fiatCode} · ${fiatMeta.symbol}${Math.round(fiatRate).toLocaleString('en-US')}/BTC cached`
+        : `${fiatCode} est.`;
+  document.getElementById('hero-balance').textContent = formatAmount(combinedSats, appState.unit, fiatRate, fiatCode);
   document.getElementById('hero-fiat-equiv').textContent =
     appState.unit === 'usd'
       ? `${formatAmount(combinedSats, 'sats')} · ${rateSuffix}`
-      : `${formatAmount(combinedSats, 'usd', liveRate)} ${rateSuffix}`;
+      : `${formatAmount(combinedSats, 'usd', fiatRate, fiatCode)} ${rateSuffix}`;
   document.getElementById('hero-breakdown').textContent =
     `${arkSpendable.toLocaleString('en-US')} Ark spendable · ${onchainBal.toLocaleString('en-US')} L1 Exit Reserve`;
 
@@ -587,8 +671,8 @@ function renderAll() {
 
   // 5. Network / Settings View
   document.getElementById('mode-pill').textContent = `Live ${snap.network} WASM`;
-  document.getElementById('settings-ark-server').textContent = snap.preset.serverAddress;
-  document.getElementById('settings-esplora').textContent = snap.preset.esploraAddress;
+  document.getElementById('settings-ark-server').textContent = appState.settings.customServer || snap.preset.serverAddress;
+  document.getElementById('settings-esplora').textContent = appState.settings.customEsplora || snap.preset.esploraAddress;
   document.getElementById('settings-ark-addr').textContent = snap.arkAddress || '—';
   document.getElementById('settings-l1-addr').textContent = snap.onchainAddress || '—';
   document.getElementById('settings-mailbox').textContent = snap.debugInfo?.mailboxId || '—';
@@ -596,10 +680,92 @@ function renderAll() {
   if (priceEl) priceEl.textContent = formatPriceFeedSummary();
   const pwaEl = document.getElementById('settings-pwa-status');
   if (pwaEl) pwaEl.textContent = appState.pwaStatus;
+  const fiatSel = document.getElementById('select-fiat-currency');
+  if (fiatSel) fiatSel.value = appState.settings.fiatCurrency || 'USD';
   const wtSettingsInput = document.getElementById('input-watchtower-url');
   if (document.activeElement !== wtSettingsInput) wtSettingsInput.value = appState.settings.watchtowerUrl;
+  const customArkEl = document.getElementById('input-custom-ark');
+  if (customArkEl && document.activeElement !== customArkEl) customArkEl.value = appState.settings.customServer || '';
+  const customEspEl = document.getElementById('input-custom-esplora');
+  if (customEspEl && document.activeElement !== customEspEl) customEspEl.value = appState.settings.customEsplora || '';
 
+  renderContacts();
   renderCoins();
+}
+
+/** Render Encrypted Contact Book in Vault Settings and 1-tap chips in Send modal (v1.1) */
+function renderContacts() {
+  const listEl = document.getElementById('contacts-list');
+  const pillEl = document.getElementById('contacts-count-pill');
+  const sendBar = document.getElementById('send-contacts-bar');
+  const contacts = appState.contacts || [];
+
+  if (pillEl) pillEl.textContent = `${contacts.length} Saved`;
+
+  if (listEl) {
+    if (contacts.length === 0) {
+      listEl.innerHTML = `<div style="font-size:12.5px;color:var(--ink-muted);padding:6px 2px;">No saved contacts yet. Add trusted Ark or Lightning addresses above to send in 1 tap and enable look-alike spoof warnings.</div>`;
+    } else {
+      listEl.innerHTML = contacts
+        .map(
+          (c) => `
+          <div class="contact-row">
+            <div class="contact-row-info">
+              <div class="contact-row-name">${escapeHtml(c.name)}</div>
+              <div class="contact-row-addr">${escapeHtml(c.address)}</div>
+            </div>
+            <div class="button-group" style="flex-shrink:0;">
+              <button class="btn btn-secondary btn-sm" data-send-contact="${escapeHtml(c.id)}" type="button">Send</button>
+              <button class="btn btn-ghost btn-sm" data-del-contact="${escapeHtml(c.id)}" type="button" style="color:var(--danger-red);">Remove</button>
+            </div>
+          </div>`
+        )
+        .join('');
+
+      listEl.querySelectorAll('[data-send-contact]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const contact = appState.contacts.find((x) => x.id === btn.dataset.sendContact);
+          if (!contact) return;
+          document.getElementById('send-dest').value = contact.address;
+          openModal('modal-send');
+          evaluateSendForm();
+        });
+      });
+
+      listEl.querySelectorAll('[data-del-contact]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          appState.contacts = appState.contacts.filter((x) => x.id !== btn.dataset.delContact);
+          await saveEncryptedContacts(appState.contacts, appState.sessionAesKey);
+          renderContacts();
+          showToast('Contact removed from encrypted vault.');
+        });
+      });
+    }
+  }
+
+  if (sendBar) {
+    if (contacts.length === 0) {
+      sendBar.style.display = 'none';
+      sendBar.innerHTML = '';
+    } else {
+      sendBar.style.display = 'flex';
+      sendBar.innerHTML = contacts
+        .slice(0, 8)
+        .map(
+          (c) => `<button class="chip" data-pick-contact="${escapeHtml(c.id)}" type="button">@ ${escapeHtml(c.name)}</button>`
+        )
+        .join('');
+      sendBar.querySelectorAll('[data-pick-contact]').forEach((chip) => {
+        chip.addEventListener('click', () => {
+          const contact = appState.contacts.find((x) => x.id === chip.dataset.pickContact);
+          if (!contact) return;
+          document.getElementById('send-dest').value = contact.address;
+          appState.scannedQrAmountSats = null;
+          evaluateSendForm();
+        });
+      });
+    }
+  }
 }
 
 function renderCoins() {
@@ -777,8 +943,12 @@ async function openLiveSession({ mnemonic, watchtowerSecret, network, seedVerifi
     ...settings,
     cachedOnchainAddresses: { ...(appState.settings.cachedOnchainAddresses || {}), ...(settings.cachedOnchainAddresses || {}) },
   };
-  // R2-06: Deterministic non-extractable HKDF key so encrypted local exit snapshots remain readable across reloads
+  // R2-06 / v1.1: Deterministic non-extractable HKDF key for local exit snapshots & encrypted Contact Book
   appState.sessionAesKey = await deriveLocalExitAesKey(watchtowerSecret);
+  appState.contacts = await getEncryptedContacts(appState.sessionAesKey);
+  if (appState.settings.fiatCurrency && SUPPORTED_FIAT_CURRENCIES[appState.settings.fiatCurrency]) {
+    localStorage.setItem('keel_fiat_currency', appState.settings.fiatCurrency);
+  }
 
   // F-01 / R2-02: Validate Watchtower URL strictly before setting & use random 256-bit bearer secret
   try {
@@ -790,13 +960,25 @@ async function openLiveSession({ mnemonic, watchtowerSecret, network, seedVerifi
   watchtower.setAuthToken(watchtowerSecret);
   appState.watchtowerVaultId = await deriveVaultIdFromSecret(watchtowerSecret);
 
-  // R2-01: Reuse persisted BDK on-chain address to avoid exhausting BIP-86 gap limit across reloads
+  // R2-01 / v1.1: Reuse persisted BDK on-chain address & apply optional validated custom Ark/Esplora endpoints
   const savedOnchainAddress = appState.settings.cachedOnchainAddresses?.[network] || '';
+  let customServer = null;
+  let customEsplora = null;
+  try {
+    customServer = validateRemoteServiceUrl(appState.settings.customServer, 'Ark Server') || null;
+    customEsplora = validateRemoteServiceUrl(appState.settings.customEsplora, 'Esplora API') || null;
+  } catch {
+    customServer = null;
+    customEsplora = null;
+  }
+
   appState.snapshot = await session.open({
     network,
     mnemonic,
     autoRefreshStrategy: 'delegated',
     savedOnchainAddress,
+    customServer,
+    customEsplora,
   });
 
   if (appState.snapshot?.onchainAddress && appState.snapshot.onchainAddress !== savedOnchainAddress) {
@@ -938,7 +1120,14 @@ async function evaluateSendForm() {
       return;
     }
 
-    fb.innerHTML = `<div class="callout safe"><strong>Verified by Spoof Shield &amp; Bark WASM</strong><span>Valid ${escapeHtml(methodType.toUpperCase())} destination on ${escapeHtml(appState.network)}.</span></div>`;
+    const contactCheck = matchSavedContacts(dest, appState.contacts);
+    if (contactCheck.match) {
+      fb.innerHTML = `<div class="callout safe"><strong>Trusted Contact: ${escapeHtml(contactCheck.match.name)}</strong><span>Verified ${escapeHtml(methodType.toUpperCase())} destination on ${escapeHtml(appState.network)}.</span></div>`;
+    } else if (contactCheck.lookalike) {
+      fb.innerHTML = `<div class="callout warn"><strong>Look-Alike Contact Warning</strong><span>This address closely resembles your saved contact <strong>${escapeHtml(contactCheck.lookalike.name)}</strong> (${escapeHtml(contactCheck.lookalike.address)}). Double-check every character before sending.</span></div>`;
+    } else {
+      fb.innerHTML = `<div class="callout safe"><strong>Verified by Spoof Shield &amp; Bark WASM</strong><span>Valid ${escapeHtml(methodType.toUpperCase())} destination on ${escapeHtml(appState.network)}.</span></div>`;
+    }
 
     let estFee = 0;
     if (parsedInputAmt && parsedInputAmt > 0) {
@@ -1610,6 +1799,84 @@ function bindEvents() {
     document.getElementById('btn-toggle-seed').textContent = blurred ? 'Reveal Words' : 'Hide Words';
   });
   document.getElementById('btn-start-quiz').addEventListener('click', startSeedQuiz);
+  document.getElementById('btn-print-seed').addEventListener('click', printSwissBackupSheet);
+
+  // Encrypted Contact Book — add trusted contact encrypted at rest in IndexedDB (v1.1)
+  document.getElementById('btn-add-contact').addEventListener('click', async () => {
+    const nameEl = document.getElementById('contact-name');
+    const addrEl = document.getElementById('contact-address');
+    const name = nameEl.value.trim();
+    const address = addrEl.value.trim();
+    if (!name || name.length > 60) {
+      showToast('Enter a contact name (1–60 characters).');
+      return;
+    }
+    if (!address || address.length > 512) {
+      showToast('Enter a valid Ark, Lightning, or Bitcoin address.');
+      return;
+    }
+    const safety = scanDestinationSafety(address);
+    if (!safety.safe) {
+      showToast('Blocked: Contact address contains invisible or look-alike spoofing characters.');
+      return;
+    }
+    if (appState.contacts.some((c) => c.address.toLowerCase() === address.toLowerCase())) {
+      showToast('That address is already saved in your Contact Book.');
+      return;
+    }
+    const id = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    appState.contacts = [...appState.contacts, { id, name, address, createdAt: new Date().toISOString() }];
+    await saveEncryptedContacts(appState.contacts, appState.sessionAesKey);
+    nameEl.value = '';
+    addrEl.value = '';
+    renderContacts();
+    showToast(`Saved "${name}" to your encrypted Contact Book!`);
+  });
+
+  // Display Fiat Currency switcher (v1.1)
+  document.getElementById('select-fiat-currency').addEventListener('change', async (e) => {
+    const code = e.target.value;
+    if (!SUPPORTED_FIAT_CURRENCIES[code]) return;
+    appState.settings.fiatCurrency = code;
+    localStorage.setItem('keel_fiat_currency', code);
+    await updateVaultMeta({ settings: appState.settings });
+    if (appState.snapshot) {
+      renderAll();
+    } else {
+      const fiatBtn = document.getElementById('unit-fiat-btn');
+      if (fiatBtn) fiatBtn.textContent = code;
+      const priceEl = document.getElementById('settings-price-feed');
+      if (priceEl) priceEl.textContent = formatPriceFeedSummary();
+    }
+    showToast(`Display currency switched to ${code}.`);
+  });
+
+  // Custom Ark & Esplora Server overrides (v1.1)
+  document.getElementById('btn-save-custom-servers').addEventListener('click', async () => {
+    const rawArk = document.getElementById('input-custom-ark').value.trim();
+    const rawEsp = document.getElementById('input-custom-esplora').value.trim();
+    try {
+      const safeArk = validateRemoteServiceUrl(rawArk, 'Custom Ark Server');
+      const safeEsp = validateRemoteServiceUrl(rawEsp, 'Custom Esplora URL');
+      appState.settings.customServer = safeArk;
+      appState.settings.customEsplora = safeEsp;
+      await updateVaultMeta({ settings: appState.settings });
+      if (appState.snapshot) renderAll();
+      showToast('Saved custom node endpoints! Lock and unlock your vault to connect to them.');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  document.getElementById('btn-reset-custom-servers').addEventListener('click', async () => {
+    appState.settings.customServer = '';
+    appState.settings.customEsplora = '';
+    document.getElementById('input-custom-ark').value = '';
+    document.getElementById('input-custom-esplora').value = '';
+    await updateVaultMeta({ settings: appState.settings });
+    if (appState.snapshot) renderAll();
+    showToast('Reset Ark & Esplora endpoints to Second defaults.');
+  });
 
   // Encrypted Capsule Modal (On-demand decrypt with shared backoff — F-02, F-04, R3-04)
   document.getElementById('btn-open-capsule').addEventListener('click', () => {
@@ -1708,6 +1975,12 @@ function bindEvents() {
 async function boot() {
   applyTheme();
   bindEvents();
+  window.addEventListener('afterprint', clearPrintBackupSheet);
+  const fiatSel = document.getElementById('select-fiat-currency');
+  if (fiatSel) fiatSel.value = appState.settings.fiatCurrency;
+  const fiatBtn = document.getElementById('unit-fiat-btn');
+  if (fiatBtn) fiatBtn.textContent = appState.settings.fiatCurrency;
+  renderContacts();
   registerOfflinePwa();
   refreshBtcUsdRate();
   clearInterval(priceTimer);

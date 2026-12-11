@@ -193,7 +193,7 @@
               <div class="unit-switcher" role="group" aria-label="Display unit">
                 <button class="unit-btn active" data-unit="sats" type="button">sats</button>
                 <button class="unit-btn" data-unit="btc" type="button">BTC</button>
-                <button class="unit-btn" data-unit="usd" type="button">USD</button>
+                <button class="unit-btn" data-unit="usd" id="unit-fiat-btn" type="button">USD</button>
               </div>
             </div>
           </div>
@@ -503,7 +503,7 @@
               <span class="mono" id="settings-mailbox" style="word-break:break-all;text-align:right;">&mdash;</span>
             </div>
             <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-hairline);">
-              <span style="color:var(--ink-secondary);">BTC/USD Price Feed</span>
+              <span style="color:var(--ink-secondary);">Live Price Feed</span>
               <span class="mono" id="settings-price-feed" style="text-align:right;">&mdash;</span>
             </div>
             <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;">
@@ -512,15 +512,65 @@
             </div>
           </div>
 
-          <div class="field" style="margin-top:16px;">
-            <label for="input-watchtower-url">Zero-Trust Watchtower Endpoint</label>
-            <input class="input input-mono" id="input-watchtower-url" type="text" value="/watchtower-api" />
+          <div class="settings-grid-v11" style="margin-top:16px;">
+            <div class="field">
+              <label for="select-fiat-currency">Display Fiat Currency</label>
+              <select class="select" id="select-fiat-currency">
+                <option value="USD">USD &mdash; US Dollar ($)</option>
+                <option value="EUR">EUR &mdash; Euro (&euro;)</option>
+                <option value="GBP">GBP &mdash; British Pound (&pound;)</option>
+                <option value="CAD">CAD &mdash; Canadian Dollar (CA$)</option>
+                <option value="CHF">CHF &mdash; Swiss Franc (CHF)</option>
+                <option value="AUD">AUD &mdash; Australian Dollar (A$)</option>
+                <option value="JPY">JPY &mdash; Japanese Yen (&yen;)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="input-watchtower-url">Zero-Trust Watchtower Endpoint</label>
+              <input class="input input-mono" id="input-watchtower-url" type="text" value="/watchtower-api" />
+            </div>
           </div>
 
-          <div class="button-group" style="margin-top:16px;">
+          <!-- Custom Self-Hosted Ark & Esplora Server Overrides (v1.1) -->
+          <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border-hairline);">
+            <div class="instrument-label" style="margin-bottom:8px;">Custom Node Endpoints (Optional &middot; HTTPS or Localhost)</div>
+            <div class="settings-grid-v11">
+              <div class="field">
+                <label for="input-custom-ark">Custom Ark Server URL</label>
+                <input class="input input-mono" id="input-custom-ark" type="text" placeholder="Default: Second Ark server" />
+              </div>
+              <div class="field">
+                <label for="input-custom-esplora">Custom Esplora API URL</label>
+                <input class="input input-mono" id="input-custom-esplora" type="text" placeholder="Default: Second Esplora" />
+              </div>
+            </div>
+            <div class="button-group" style="margin-top:10px;">
+              <button class="btn btn-secondary btn-sm" id="btn-save-custom-servers" type="button">Save Custom Endpoints</button>
+              <button class="btn btn-ghost btn-sm" id="btn-reset-custom-servers" type="button">Reset to Second Defaults</button>
+            </div>
+          </div>
+
+          <div class="button-group" style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border-hairline);">
             <button class="btn btn-secondary btn-sm" id="btn-lock-vault" type="button">Lock Vault</button>
             <button class="btn btn-ghost" id="btn-wipe-vault" type="button" style="color:var(--danger-red);">Wipe Local Vault</button>
           </div>
+        </div>
+
+        <!-- ENCRYPTED CONTACT BOOK (v1.1) -->
+        <div class="card">
+          <div class="section-header">
+            <div>
+              <h2 class="section-title">Encrypted Contact Book</h2>
+              <p class="section-subtitle">Saved trusted Ark &amp; Lightning addresses encrypted at rest in IndexedDB via HKDF-SHA256. Also detects look-alike spoof addresses on Send.</p>
+            </div>
+            <span class="pill-status ok" id="contacts-count-pill">0 Saved</span>
+          </div>
+          <div class="contact-add-row">
+            <input class="input" id="contact-name" type="text" placeholder="Contact name (e.g. Alice)" maxlength="60" />
+            <input class="input input-mono" id="contact-address" type="text" placeholder="tark1..., user@domain, or tb1p..." maxlength="512" />
+            <button class="btn btn-primary btn-sm" id="btn-add-contact" type="button" style="flex-shrink:0;">Save Contact</button>
+          </div>
+          <div class="contacts-list" id="contacts-list" style="margin-top:12px;"></div>
         </div>
       </section>
     </main>
@@ -550,6 +600,8 @@
         </div>
       </div>
 
+      <div id="send-contacts-bar" class="preset-chips" style="display:none;"></div>
+
       <div class="preset-chips">
         <button class="chip danger-chip" data-preset="spoof" type="button">Test Spoof Attack</button>
         <button class="chip" data-preset="self-ark" type="button">Send to Self (Ark)</button>
@@ -567,7 +619,7 @@
         <input class="input" id="send-note" type="text" placeholder="Coffee, invoice, vault..." />
       </div>
 
-      <div style="padding:12px 14px;border-radius:13px;background:var(--bg-canvas);border:1px solid var(--border-hairline);font-size:13px;display:flex;flex-direction:column;gap:5px;">
+      <div style="padding:12px 14px;border-radius:var(--radius-sm);background:var(--bg-canvas);border:1px solid var(--border-hairline);font-size:13px;display:flex;flex-direction:column;gap:5px;">
         <div style="display:flex;justify-content:space-between;"><span style="color:var(--ink-secondary);">Bark Parsed Rail</span><strong id="send-rail-label">Waiting for address</strong></div>
         <div style="display:flex;justify-content:space-between;"><span style="color:var(--ink-secondary);">Estimated Fee</span><span id="send-fee-label">&mdash;</span></div>
       </div>
@@ -628,14 +680,14 @@
     </div>
   </div>
 
-  <!-- MODAL: SEED CHECKUP (On-demand passphrase unlock — F-02) -->
+  <!-- MODAL: SEED CHECKUP (On-demand passphrase unlock — F-02, Printable Swiss Backup Sheet — v1.1) -->
   <div class="modal-backdrop" id="modal-seed" role="dialog" aria-modal="true" aria-labelledby="seed-modal-title">
     <div class="modal">
       <div class="modal-header">
         <h2 class="modal-title" id="seed-modal-title">12-Word Recovery Phrase</h2>
         <button class="icon-close" data-close-modal="modal-seed" type="button" aria-label="Close">&times;</button>
       </div>
-      <p style="margin:0;font-size:13px;color:var(--ink-secondary);">Keel never keeps your seed phrase in memory while unlocked. Re-enter your vault passphrase to view or verify your words.</p>
+      <p style="margin:0;font-size:13px;color:var(--ink-secondary);">Keel never keeps your seed phrase in memory while unlocked. Re-enter your vault passphrase to view, verify, or print your Swiss paper backup sheet.</p>
       <div id="seed-unlock-row" style="display:flex;gap:8px;">
         <input class="input" id="seed-unlock-pass" type="password" placeholder="Enter vault passphrase" autocomplete="current-password" />
         <button class="btn btn-primary btn-sm" id="btn-decrypt-seed" type="button" style="flex-shrink:0;">Unlock</button>
@@ -645,6 +697,7 @@
       <div class="button-group" id="seed-actions-row" style="display:none;">
         <button class="btn btn-secondary btn-sm" id="btn-toggle-seed" type="button">Reveal Words</button>
         <button class="btn btn-primary btn-sm" id="btn-start-quiz" type="button">Verify 3-Word Checkup</button>
+        <button class="btn btn-ghost btn-sm" id="btn-print-seed" type="button">Print Paper Backup</button>
       </div>
       <div id="seed-quiz-area" style="display:none;flex-direction:column;gap:10px;padding-top:10px;border-top:1px solid var(--border-hairline);"></div>
     </div>
@@ -746,6 +799,9 @@
   </div>
 
   <div class="toast-tray" id="toast-tray" aria-live="polite"></div>
+
+  <!-- PRINT-ONLY SWISS PAPER BACKUP SHEET (Populated transiently only during print, wiped immediately after) -->
+  <section class="print-backup-sheet" id="print-backup-sheet" aria-hidden="true"></section>
 
   <script type="module" src="./src/app.js"></script>
 </body>
