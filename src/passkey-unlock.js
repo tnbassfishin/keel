@@ -109,6 +109,27 @@ export async function unwrapPassphraseWithPrf(record, prfOutputBytes) {
 }
 
 /**
+ * Verify WebAuthn authenticatorData flags byte (offset 32):
+ * Requires both User Present (UP = 0x01) and User Verified (UV = 0x04) bits to be set (R5-03).
+ */
+export function verifyAuthenticatorFlags(authenticatorData) {
+  if (!authenticatorData) return false;
+  let bytes;
+  if (authenticatorData instanceof Uint8Array) {
+    bytes = authenticatorData;
+  } else if (ArrayBuffer.isView(authenticatorData)) {
+    bytes = new Uint8Array(authenticatorData.buffer, authenticatorData.byteOffset, authenticatorData.byteLength);
+  } else if (authenticatorData instanceof ArrayBuffer) {
+    bytes = new Uint8Array(authenticatorData);
+  } else {
+    return false;
+  }
+  if (bytes.byteLength < 37) return false;
+  const flags = bytes[32];
+  return (flags & 0x05) === 0x05;
+}
+
+/**
  * Enroll a platform biometric passkey (Face ID / Touch ID / Windows Hello) with WebAuthn PRF.
  * Evaluates PRF during create() or falls back to a single immediate get() assertion when needed.
  */
@@ -143,8 +164,8 @@ export async function enrollBiometricPasskey(passphrase) {
     },
   });
 
-  if (!cred || !cred.rawId) {
-    throw new Error('Biometric passkey creation was canceled.');
+  if (!cred || !cred.rawId || cred.rawId.byteLength < 16) {
+    throw new Error('Biometric passkey creation was canceled or returned an invalid credential ID.');
   }
 
   const credentialIdB64 = bytesToBase64(new Uint8Array(cred.rawId));
@@ -168,6 +189,9 @@ export async function enrollBiometricPasskey(passphrase) {
         },
       },
     });
+    if (!verifyAuthenticatorFlags(assertion?.response?.authenticatorData)) {
+      throw new Error('Biometric user verification (UV) flag was not attested by the authenticator.');
+    }
     const getExt = typeof assertion?.getClientExtensionResults === 'function' ? assertion.getClientExtensionResults() : {};
     prfFirst = getExt?.prf?.results?.first ? new Uint8Array(getExt.prf.results.first) : null;
   }
@@ -176,13 +200,17 @@ export async function enrollBiometricPasskey(passphrase) {
     throw new Error('Your browser or authenticator did not return a WebAuthn PRF key. Passphrase unlock remains active.');
   }
 
-  return wrapPassphraseWithPrf({
-    passphrase,
-    prfOutputBytes: prfFirst,
-    credentialIdB64,
-    rpId,
-    prfSaltB64: bytesToBase64(prfSalt),
-  });
+  try {
+    return await wrapPassphraseWithPrf({
+      passphrase,
+      prfOutputBytes: prfFirst,
+      credentialIdB64,
+      rpId,
+      prfSaltB64: bytesToBase64(prfSalt),
+    });
+  } finally {
+    prfFirst.fill(0);
+  }
 }
 
 /**
@@ -195,14 +223,20 @@ export async function unlockWithBiometricPasskey(record) {
   if (!record || record.format !== 'keel-passkey-v1') {
     throw new Error('No biometric passkey is enrolled on this device.');
   }
+  if (record.rpId !== window.location.hostname) {
+    throw new Error('Passkey relying party ID does not match the current origin.');
+  }
 
   const credIdBytes = base64ToBytes(record.credentialId);
   const prfSaltBytes = base64ToBytes(record.prfSalt);
+  if (credIdBytes.byteLength < 16 || prfSaltBytes.byteLength !== 32) {
+    throw new Error('Malformed passkey credential metadata.');
+  }
 
   const assertion = await navigator.credentials.get({
     publicKey: {
       challenge: crypto.getRandomValues(new Uint8Array(32)),
-      rpId: record.rpId || window.location.hostname,
+      rpId: record.rpId,
       allowCredentials: [{ type: 'public-key', id: credIdBytes }],
       userVerification: 'required',
       timeout: 60_000,
@@ -212,11 +246,19 @@ export async function unlockWithBiometricPasskey(record) {
     },
   });
 
+  if (!verifyAuthenticatorFlags(assertion?.response?.authenticatorData)) {
+    throw new Error('Biometric user verification (UV) was not attested by the authenticator. Unlock with your passphrase instead.');
+  }
+
   const ext = typeof assertion?.getClientExtensionResults === 'function' ? assertion.getClientExtensionResults() : {};
   const prfFirst = ext?.prf?.results?.first ? new Uint8Array(ext.prf.results.first) : null;
   if (!prfFirst || prfFirst.byteLength < 16) {
     throw new Error('Biometric verification did not yield a PRF key. Unlock with your passphrase instead.');
   }
 
-  return unwrapPassphraseWithPrf(record, prfFirst);
+  try {
+    return await unwrapPassphraseWithPrf(record, prfFirst);
+  } finally {
+    prfFirst.fill(0);
+  }
 }

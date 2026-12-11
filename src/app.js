@@ -43,6 +43,7 @@ import {
   isValidOnchainAddressForNetwork,
   matchSavedContacts,
   validateRemoteServiceUrl,
+  computeSafeBoardAmountSats,
   escapeHtml,
   formatAmount,
 } from './zero-loss-engine.js';
@@ -298,7 +299,7 @@ function formatPriceFeedSummary() {
 }
 
 async function registerOfflinePwa() {
-  const APP_VERSION_LABEL = 'v1.2.1';
+  const APP_VERSION_LABEL = 'v1.2.2';
   const updateStatus = (text) => {
     appState.pwaStatus = text;
     const el = document.getElementById('settings-pwa-status');
@@ -1335,20 +1336,36 @@ async function evaluateSendForm() {
     return;
   }
 
-  // 2. Parse via Bark WASM
+  // 2. Enforce strict BIP-21 / BIP-321 / lightning: URI checks on pasted AND scanned inputs (R5-02)
+  let uriParsed = null;
+  if (/^(bitcoin|lightning):/i.test(dest.trim())) {
+    try {
+      uriParsed = parseScannedPaymentPayload(dest);
+    } catch (uriErr) {
+      fb.innerHTML = `<div class="callout danger"><strong>Blocked: Invalid Payment URI</strong><span>${escapeHtml(uriErr.message || 'Malformed payment URI.')}</span></div>`;
+      document.getElementById('send-rail-label').textContent = 'Blocked';
+      document.getElementById('send-fee-label').textContent = '—';
+      btnLabel.textContent = 'Blocked Payment URI';
+      return;
+    }
+  }
+  const effectiveDest = uriParsed ? uriParsed.destination : dest.trim();
+  const uriQueryAmt = uriParsed?.amountSats || appState.scannedQrAmountSats;
+
+  // 3. Parse via Bark WASM
   try {
-    const parsed = await session.parsePayment(dest);
+    const parsed = await session.parsePayment(effectiveDest);
     if (mySeq !== sendEvalSeq) return; // drop stale async resolution (F-03)
 
     const option = parsed.defaultOption || parsed.options?.find((o) => !o.errors || o.errors.length === 0) || parsed.options?.[0];
     const hasFixedInvoiceAmt = Number.isSafeInteger(parsed.amountSats) && parsed.amountSats > 0;
     if (hasFixedInvoiceAmt) {
-      // R2-03: Detect BIP-321 ?amount= mismatch against embedded invoice amount
-      if (appState.scannedQrAmountSats && appState.scannedQrAmountSats !== parsed.amountSats) {
+      // R2-03 & R5-02: Detect BIP-321 ?amount= mismatch against embedded invoice amount for both pasted & scanned URIs
+      if (uriQueryAmt && uriQueryAmt !== parsed.amountSats) {
         amtInput.value = String(parsed.amountSats);
         amtInput.readOnly = true;
         if (sendAllBtn) sendAllBtn.disabled = true;
-        fb.innerHTML = `<div class="callout danger"><strong>Conflicting Payment Amounts Blocked</strong><span>QR query requested ${appState.scannedQrAmountSats.toLocaleString('en-US')} sats, but the embedded invoice specifies ${parsed.amountSats.toLocaleString('en-US')} sats. Verify directly with the recipient.</span></div>`;
+        fb.innerHTML = `<div class="callout danger"><strong>Conflicting Payment Amounts Blocked</strong><span>Payment URI query requested ${uriQueryAmt.toLocaleString('en-US')} sats, but the embedded invoice specifies ${parsed.amountSats.toLocaleString('en-US')} sats. Verify directly with the recipient.</span></div>`;
         document.getElementById('send-rail-label').textContent = 'Conflict';
         document.getElementById('send-fee-label').textContent = '—';
         btnLabel.textContent = 'Amount Conflict Blocked';
@@ -1360,6 +1377,9 @@ async function evaluateSendForm() {
     } else {
       amtInput.readOnly = false;
       if (sendAllBtn) sendAllBtn.disabled = false;
+      if (uriParsed?.amountSats && !amtInput.value.trim()) {
+        amtInput.value = String(uriParsed.amountSats);
+      }
     }
 
     const rawAmtStr = amtInput.value.trim();
@@ -1380,7 +1400,7 @@ async function evaluateSendForm() {
       return;
     }
 
-    const contactCheck = matchSavedContacts(dest, appState.contacts);
+    const contactCheck = matchSavedContacts(effectiveDest, appState.contacts);
     if (contactCheck.match) {
       fb.innerHTML = `<div class="callout safe"><strong>Trusted Contact: ${escapeHtml(contactCheck.match.name)}</strong><span>Verified ${escapeHtml(methodType.toUpperCase())} destination on ${escapeHtml(appState.network)}.</span></div>`;
     } else if (contactCheck.lookalike) {
@@ -1424,7 +1444,7 @@ async function evaluateSendForm() {
     const needsHold = parsedInputAmt >= appState.settings.cooloffThresholdSat;
     // Freeze exact validated intent so click-time DOM edits cannot bypass guardrails (F-03)
     appState.verifiedSendIntent = Object.freeze({
-      destination: dest.trim(),
+      destination: effectiveDest,
       method: option.method,
       methodType,
       amountSat: parsedInputAmt,
@@ -2024,18 +2044,31 @@ function bindEvents() {
     }
   });
   document.getElementById('btn-board-reserve').addEventListener('click', async () => {
+    const boardBtn = document.getElementById('btn-board-reserve');
+    if (boardBtn.disabled) return;
     const confirmed = appState.snapshot?.onchainBalance?.confirmedSats || 0;
-    if (confirmed < 5000) {
-      showToast('Fund your BDK Taproot L1 Reserve address first (need > 5,000 confirmed sats to board).');
+    const exitFee = appState.snapshot?.exitFeeEstimate?.exitBroadcastFeeSats || 0;
+    const { boardableSats, requiredReserveSats } = computeSafeBoardAmountSats(confirmed, exitFee);
+    if (boardableSats <= 0) {
+      showToast(
+        `Keeping ${requiredReserveSats.toLocaleString('en-US')} sats reserved on L1 for emergency exits. Fund above ${(requiredReserveSats + 1000).toLocaleString('en-US')} confirmed sats to board surplus into Ark.`
+      );
       return;
     }
+    const ok = window.confirm(
+      `Board ${boardableSats.toLocaleString('en-US')} sats from your BDK L1 Reserve into Ark?\n\nKeel will leave ${requiredReserveSats.toLocaleString('en-US')} sats untouched on Layer 1 for emergency unilateral exit fees.`
+    );
+    if (!ok) return;
+
+    boardBtn.disabled = true;
     try {
-      const boardAmt = Math.max(1000, confirmed - 25000);
-      await session.boardFromOnchain(boardAmt);
+      await session.boardFromOnchain(boardableSats);
       await refreshSnapshotAndWatchtower();
-      showToast(`Boarded ${boardAmt.toLocaleString('en-US')} sats from L1 into Ark!`);
+      showToast(`Boarded ${boardableSats.toLocaleString('en-US')} sats from L1 into Ark!`);
     } catch (err) {
       showToast(`Board error: ${err.message}`);
+    } finally {
+      boardBtn.disabled = false;
     }
   });
 

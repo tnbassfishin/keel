@@ -23,6 +23,7 @@ import {
   verifyBase58CheckAddress,
   matchSavedContacts,
   validateRemoteServiceUrl,
+  computeSafeBoardAmountSats,
   formatAmount,
 } from '../src/zero-loss-engine.js';
 import {
@@ -35,6 +36,7 @@ import {
   isBlockedAlertIp,
   validateAlertWebhookUrl,
   validateAlertFormat,
+  sendPinnedHttpsPost,
 } from '../watchtower/server.js';
 import {
   WatchtowerClient,
@@ -44,6 +46,7 @@ import {
 import {
   wrapPassphraseWithPrf,
   unwrapPassphraseWithPrf,
+  verifyAuthenticatorFlags,
 } from '../src/passkey-unlock.js';
 import { parseScannedPaymentPayload, decodeQrFromImageFile } from '../src/qr-scanner.js';
 import { fetchLiveBtcUsdRate, isValidBtcUsdRate, getRateForCurrency } from '../src/price-feed.js';
@@ -1305,6 +1308,7 @@ describe('Keel v1.2 — Biometric Passkey PRF & Zero-Loss Watchtower Alerts', ()
     const srv = createWatchtowerServer({
       dataDir: dir,
       enableBackgroundLoop: false,
+      testAlertCooldownMs: 0,
       dnsLookupImpl: async (host) => {
         if (host === 'rebind.evil.test') return [{ address: '169.254.169.254', family: 4 }];
         return [{ address: '93.184.216.34', family: 4 }];
@@ -1321,7 +1325,7 @@ describe('Keel v1.2 — Biometric Passkey PRF & Zero-Loss Watchtower Alerts', ()
           mockRedirectNext = false;
           return new Response('', { status: 302, headers: { Location: 'http://127.0.0.1:8080/internal' } });
         }
-        sentAlerts.push({ url: String(reqUrl), headers: opts.headers, body: opts.body, redirect: opts.redirect });
+        sentAlerts.push({ url: String(reqUrl), headers: opts.headers, body: opts.body, redirect: opts.redirect, resolvedIp: opts.resolvedIp });
         return new Response('ok', { status: 200 });
       },
     });
@@ -1374,6 +1378,7 @@ describe('Keel v1.2 — Biometric Passkey PRF & Zero-Loss Watchtower Alerts', ()
       assert.equal(testJson.format, 'ntfy');
       assert.equal(sentAlerts.length, 1);
       assert.equal(sentAlerts[0].redirect, 'manual');
+      assert.equal(sentAlerts[0].resolvedIp, '93.184.216.34');
       assert.equal(sentAlerts[0].headers.Title, 'Keel Watchtower Alert Test');
       assert.ok(!sentAlerts[0].body.includes(token), 'alert payload must never leak bearer secret');
 
@@ -1410,6 +1415,254 @@ describe('Keel v1.2 — Biometric Passkey PRF & Zero-Loss Watchtower Alerts', ()
     }
   });
 });
+
+describe('Fifth-Pass Security Audit Regressions (R5-01..R5-06)', () => {
+  it('blocks extended reserved/NAT64 IPs and pins outbound alert HTTPS to the validated IP (R5-01)', () => {
+    for (const blocked of [
+      '198.18.0.1',
+      '198.19.255.254',
+      '198.51.100.1',
+      '203.0.113.1',
+      '64:ff9b::1',
+      '2001:db8::1',
+    ]) {
+      assert.equal(isBlockedAlertIp(blocked), true, `must block reserved IP ${blocked}`);
+    }
+    assert.equal(typeof sendPinnedHttpsPost, 'function');
+
+    const wtSrc = fs.readFileSync(path.resolve('watchtower/server.js'), 'utf8');
+    assert.ok(wtSrc.includes('alertFetchImpl = null'), 'production Watchtower must default to sendPinnedHttpsPost');
+    assert.ok(wtSrc.includes('sendPinnedHttpsPost({'), 'sendVaultAlert must dispatch via IP-pinned HTTPS request');
+  });
+
+  it('enforces BIP-21/321 URI validation and query-vs-BOLT11 conflict blocking on pasted inputs (R5-02)', () => {
+    const appSrc = fs.readFileSync(path.resolve('src/app.js'), 'utf8');
+    const evalIdx = appSrc.indexOf('async function evaluateSendForm()');
+    const execIdx = appSrc.indexOf('function executeSendPayment()');
+    assert.ok(evalIdx !== -1 && execIdx > evalIdx);
+    const evalBody = appSrc.slice(evalIdx, execIdx);
+
+    assert.ok(evalBody.includes('/^(bitcoin|lightning):/i.test(dest.trim())'), 'evaluateSendForm must intercept pasted URIs');
+    assert.ok(evalBody.includes('parseScannedPaymentPayload(dest)'), 'evaluateSendForm must validate pasted URIs via parseScannedPaymentPayload');
+    assert.ok(evalBody.includes('const uriQueryAmt = uriParsed?.amountSats || appState.scannedQrAmountSats;'));
+    assert.ok(evalBody.includes('if (uriQueryAmt && uriQueryAmt !== parsed.amountSats)'));
+  });
+
+  it('verifies WebAuthn UP+UV authenticatorData flags, rpId check, and raw PRF zeroization (R5-03)', () => {
+    const makeAuthData = (flagsByte, len = 37) => {
+      const buf = new Uint8Array(len);
+      if (len > 32) buf[32] = flagsByte;
+      return buf;
+    };
+
+    assert.equal(verifyAuthenticatorFlags(makeAuthData(0x05)), true, 'UP|UV (0x05) must pass');
+    assert.equal(verifyAuthenticatorFlags(makeAuthData(0x1d)), true, 'UP|UV with extra backup/extension bits must pass');
+    assert.equal(verifyAuthenticatorFlags(makeAuthData(0x01)), false, 'UP only (UV=0) must fail');
+    assert.equal(verifyAuthenticatorFlags(makeAuthData(0x04)), false, 'UV without UP must fail');
+    assert.equal(verifyAuthenticatorFlags(makeAuthData(0x05, 36)), false, 'truncated authenticatorData (<37 bytes) must fail');
+    assert.equal(verifyAuthenticatorFlags(null), false);
+
+    const passkeySrc = fs.readFileSync(path.resolve('src/passkey-unlock.js'), 'utf8');
+    assert.ok(passkeySrc.includes('record.rpId !== window.location.hostname'), 'must bind record.rpId to window.location.hostname');
+    assert.ok(passkeySrc.includes('prfSaltBytes.byteLength !== 32'), 'must enforce 32-byte prfSalt length');
+    assert.ok((passkeySrc.match(/prfFirst\.fill\(0\)/g) || []).length >= 2, 'must zeroize raw PRF buffer in both enroll and unlock');
+  });
+
+  it('requires valid txid alongside txHex, skips confirmed wave packages, and fires per-wave exit alerts (R5-04)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keel-r5-waves-'));
+    const confirmed = new Set();
+    const broadcasts = [];
+    const sentAlerts = [];
+    const VALID_TXID_WAVE0_B = '4'.repeat(64);
+    const VALID_TX_HEX_WAVE0_B = '02000000' + 'ef'.repeat(80);
+
+    const srv = createWatchtowerServer({
+      dataDir: dir,
+      enableBackgroundLoop: false,
+      testAlertCooldownMs: 0,
+      dnsLookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+      esploraFetchImpl: async (reqUrl, opts = {}) => {
+        const u = String(reqUrl);
+        if (u.endsWith('/blocks/tip/height')) return new Response('200050', { status: 200 });
+        if (u.includes('/tx/') && u.endsWith('/status')) {
+          const txid = u.split('/tx/')[1].split('/status')[0];
+          return new Response(JSON.stringify({ confirmed: confirmed.has(txid) }), { status: 200 });
+        }
+        if (u.endsWith('/txs/package')) {
+          broadcasts.push(JSON.parse(opts.body));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+      alertFetchImpl: async (_reqUrl, opts) => {
+        sentAlerts.push({ headers: opts.headers, body: opts.body });
+        return new Response('ok', { status: 200 });
+      },
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const token = generateWatchtowerSecret();
+      const vaultId = await deriveVaultIdFromSecret(token);
+      const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+      // 1. Missing txid alongside txHex MUST be rejected with HTTP 400
+      const missingTxidRes = await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          network: 'Signet',
+          esploraAddress: 'https://esplora.signet.2nd.dev',
+          vtxos: [{ id: 'v1', amountSats: 20000, expiryHeight: 200100 }],
+          presignedExits: {
+            waves: [{ wave: 0, packages: [{ vtxoId: 'v1', exit: { txHex: VALID_TX_HEX_WAVE0 } }] }],
+          },
+        }),
+      });
+      assert.equal(missingTxidRes.status, 400);
+
+      // 2. Sync valid 2-wave vault where Wave 0 has 2 packages (one already confirmed, one unconfirmed)
+      const syncRes = await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          network: 'Signet',
+          esploraAddress: 'https://esplora.signet.2nd.dev',
+          triggerLeadBlocks: 144,
+          alertWebhookUrl: 'https://ntfy.sh/keel-r5-wave-alerts',
+          vtxos: [{ id: 'v1', amountSats: 25000, expiryHeight: 200100 }],
+          presignedExits: {
+            waves: [
+              {
+                wave: 0,
+                packages: [
+                  { vtxoId: 'v1', exit: { txid: VALID_TXID_WAVE0, txHex: VALID_TX_HEX_WAVE0 } },
+                  { vtxoId: 'v2', exit: { txid: VALID_TXID_WAVE0_B, txHex: VALID_TX_HEX_WAVE0_B } },
+                ],
+              },
+              {
+                wave: 1,
+                packages: [{ vtxoId: 'v1', exit: { txid: VALID_TXID_WAVE1, txHex: VALID_TX_HEX_WAVE1 } }],
+              },
+            ],
+          },
+        }),
+      });
+      assert.equal(syncRes.status, 200);
+
+      // Confirm only the first package of Wave 0 -> check should skip the confirmed one and broadcast only the unconfirmed one
+      confirmed.add(VALID_TXID_WAVE0);
+      const chk0 = await (
+        await fetch(`${url}/api/v1/vaults/${vaultId}/check`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ dryRun: false }),
+        })
+      ).json();
+      assert.equal(chk0.currentWaveIndex, 0);
+      assert.equal(chk0.broadcastReport.outcomes[0].skipped, 'confirmed');
+      assert.equal(broadcasts.length, 1);
+      assert.equal(broadcasts[0][0], VALID_TX_HEX_WAVE0_B);
+      assert.equal(sentAlerts.length, 1);
+      assert.match(sentAlerts[0].headers.Title, /Wave 1/);
+
+      // Now confirm the second package of Wave 0 -> Wave 1 broadcasts AND fires its own distinct alert immediately (not suppressed by 6h cooldown)
+      confirmed.add(VALID_TXID_WAVE0_B);
+      const chk1 = await (
+        await fetch(`${url}/api/v1/vaults/${vaultId}/check`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ dryRun: false }),
+        })
+      ).json();
+      assert.equal(chk1.currentWaveIndex, 1);
+      assert.equal(broadcasts.length, 2);
+      assert.equal(broadcasts[1][0], VALID_TX_HEX_WAVE1);
+      assert.equal(sentAlerts.length, 2, 'Wave 1 broadcast must fire its own alert and not be suppressed by Wave 0 cooldown');
+      assert.match(sentAlerts[1].headers.Title, /Wave 2/);
+    } finally {
+      await new Promise((r) => srv.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces per-vault cooldown on POST /test-alert returning HTTP 429 on rapid bursts (R5-05)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keel-r5-cooldown-'));
+    let dispatchCount = 0;
+
+    const srv = createWatchtowerServer({
+      dataDir: dir,
+      enableBackgroundLoop: false,
+      dnsLookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+      alertFetchImpl: async () => {
+        dispatchCount += 1;
+        return new Response('ok', { status: 200 });
+      },
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      const token = generateWatchtowerSecret();
+      const vaultId = await deriveVaultIdFromSecret(token);
+      const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+      await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          network: 'Signet',
+          alertWebhookUrl: 'https://ntfy.sh/keel-cooldown-test',
+          vtxos: [],
+        }),
+      });
+
+      const first = await fetch(`${url}/api/v1/vaults/${vaultId}/test-alert`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+      assert.equal(first.status, 200);
+      assert.equal(dispatchCount, 1);
+
+      const second = await fetch(`${url}/api/v1/vaults/${vaultId}/test-alert`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+      assert.equal(second.status, 429);
+      assert.equal(dispatchCount, 1, 'cooldown must block second outbound webhook dispatch');
+    } finally {
+      await new Promise((r) => srv.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('protects BDK L1 Emergency Exit Reserve floor when computing safe boardable amount (R5-06)', () => {
+    assert.deepEqual(computeSafeBoardAmountSats(10_000, 0), {
+      boardableSats: 0,
+      requiredReserveSats: 25_000,
+    });
+    assert.deepEqual(computeSafeBoardAmountSats(25_500, 0), {
+      boardableSats: 0,
+      requiredReserveSats: 25_000,
+    });
+    assert.deepEqual(computeSafeBoardAmountSats(30_000, 28_000), {
+      boardableSats: 0,
+      requiredReserveSats: 35_000,
+    });
+    assert.deepEqual(computeSafeBoardAmountSats(50_000, 10_000), {
+      boardableSats: 25_000,
+      requiredReserveSats: 25_000,
+    });
+    assert.deepEqual(computeSafeBoardAmountSats(100_000, 40_000), {
+      boardableSats: 50_000,
+      requiredReserveSats: 50_000,
+    });
+  });
+});
+
 
 
 

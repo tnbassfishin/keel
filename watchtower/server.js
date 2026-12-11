@@ -13,6 +13,7 @@
  */
 
 import http from 'node:http';
+import https from 'node:https';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
@@ -26,14 +27,16 @@ const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQS = 120;
 const FETCH_TIMEOUT_MS = 8_000;
 const BROADCAST_COOLDOWN_MS = 10 * 60_000; // Do not re-broadcast same txid more than once per 10 min
-const ALERT_COOLDOWN_MS = 6 * 60 * 60_000; // At most one alert per event type every 6 hours (unless test)
+const ALERT_COOLDOWN_MS = 6 * 60 * 60_000; // At most one alert per event key every 6 hours (unless test)
+const TEST_ALERT_COOLDOWN_MS = 15_000; // Per-vault cooldown on /test-alert to prevent outbound relay abuse (R5-05)
+const MAX_UPSTREAM_RESP_BYTES = 4096;
 
 const DEFAULT_ALLOWED_ESPLORA = [
   'https://esplora.signet.2nd.dev',
   'https://mempool.second.tech/api',
 ];
 
-/** Reject loopback, RFC1918, CGNAT, link-local/cloud-metadata, multicast, and reserved IPs (SSRF guard for alerts) */
+/** Reject loopback, RFC1918, CGNAT, link-local/cloud-metadata, benchmarking, TEST-NET, NAT64, multicast, and reserved IPs (R5-01) */
 export function isBlockedAlertIp(rawIp) {
   const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!ip) return true;
@@ -44,13 +47,16 @@ export function isBlockedAlertIp(rawIp) {
   if (ipVer === 4) {
     const parts = ip.split('.').map(Number);
     if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-    const [a, b] = parts;
+    const [a, b, c] = parts;
     if (a === 0 || a === 10 || a === 127) return true;
     if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
     if (a === 169 && b === 254) return true; // link-local & cloud metadata 169.254.0.0/16
     if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
     if (a === 192 && b === 168) return true; // RFC1918
     if (a === 192 && b === 0) return true; // IETF protocol / TEST-NET-1
+    if (a === 198 && (b === 18 || b === 19)) return true; // RFC 2544 benchmarking 198.18.0.0/15
+    if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
     if (a >= 224) return true; // multicast & reserved
     return false;
   }
@@ -59,9 +65,85 @@ export function isBlockedAlertIp(rawIp) {
     if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // ULA fc00::/7
     if (/^fe[89ab]/.test(ip)) return true; // link-local fe80::/10
     if (ip.startsWith('ff')) return true; // multicast ff00::/8
+    if (ip.startsWith('64:ff9b:')) return true; // NAT64 well-known prefix 64:ff9b::/96
+    if (ip.startsWith('2001:db8:')) return true; // documentation prefix
     return false;
   }
   return true;
+}
+
+/**
+ * Dispatch an HTTPS POST directly to a pre-validated IP address with explicit TLS SNI & Host header.
+ * Eliminates DNS-rebinding TOCTOU by never allowing a second DNS resolution inside the HTTP client (R5-01).
+ */
+export function sendPinnedHttpsPost({ parsedUrl, pinnedIp, headers, body, timeoutMs = FETCH_TIMEOUT_MS }) {
+  return new Promise((resolve, reject) => {
+    const bodyBuf = Buffer.from(String(body || ''), 'utf8');
+    const cleanHost = parsedUrl.hostname.replace(/^\[|\]$/g, '');
+    const req = https.request(
+      {
+        host: pinnedIp,
+        port: parsedUrl.port ? Number(parsedUrl.port) : 443,
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method: 'POST',
+        servername: net.isIP(cleanHost) ? undefined : cleanHost,
+        headers: {
+          ...headers,
+          Host: parsedUrl.host,
+          'Content-Length': bodyBuf.byteLength,
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        let bytes = 0;
+        res.on('data', (chunk) => {
+          bytes += chunk.length;
+          if (bytes > MAX_UPSTREAM_RESP_BYTES) {
+            res.destroy();
+          }
+        });
+        res.on('end', () => {
+          const status = res.statusCode || 0;
+          resolve({ ok: status >= 200 && status < 300, status });
+        });
+        res.on('close', () => {
+          const status = res.statusCode || 0;
+          resolve({ ok: status >= 200 && status < 300, status });
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Alert webhook timed out.'));
+    });
+    req.on('error', reject);
+    req.end(bodyBuf);
+  });
+}
+
+async function readTextBounded(res, maxBytes = MAX_UPSTREAM_RESP_BYTES) {
+  if (!res?.body || typeof res.body.getReader !== 'function') {
+    const t = await res.text();
+    return t.slice(0, maxBytes);
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = Math.min(value.byteLength, maxBytes - total);
+      chunks.push(value.subarray(0, take));
+      total += take;
+      if (total >= maxBytes) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } catch {
+    // ignore stream cancel errors
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
 }
 
 export function validateAlertWebhookUrl(rawUrl) {
@@ -215,8 +297,13 @@ export function validateExitPackages(presignedExits, remainingExits) {
           if (pkg?.exit?.txid !== undefined && pkg.exit.txid !== null && !TXID_HEX_REGEX.test(String(pkg.exit.txid))) {
             throw new Error('Invalid txid in presigned exit transaction.');
           }
-          if (pkg?.exit?.txHex && !isValidRawTxHex(pkg.exit.txHex)) {
-            throw new Error('Invalid hex in presigned exit transaction.');
+          if (pkg?.exit?.txHex) {
+            if (!isValidRawTxHex(pkg.exit.txHex)) {
+              throw new Error('Invalid hex in presigned exit transaction.');
+            }
+            if (!TXID_HEX_REGEX.test(String(pkg.exit.txid || ''))) {
+              throw new Error('Presigned exit transaction with txHex must include a valid 64-hex txid.');
+            }
           }
           if (pkg?.child?.txid !== undefined && pkg.child.txid !== null && !TXID_HEX_REGEX.test(String(pkg.child.txid))) {
             throw new Error('Invalid txid in presigned CPFP child transaction.');
@@ -251,8 +338,13 @@ export function validateExitPackages(presignedExits, remainingExits) {
         if (tx?.txid !== undefined && tx.txid !== null && !TXID_HEX_REGEX.test(String(tx.txid))) {
           throw new Error('Invalid txid in remaining exit transaction.');
         }
-        if (tx?.txHex && !isValidRawTxHex(tx.txHex)) {
-          throw new Error('Invalid hex in remaining exit transaction.');
+        if (tx?.txHex) {
+          if (!isValidRawTxHex(tx.txHex)) {
+            throw new Error('Invalid hex in remaining exit transaction.');
+          }
+          if (!TXID_HEX_REGEX.test(String(tx.txid || ''))) {
+            throw new Error('Remaining exit transaction with txHex must include a valid 64-hex txid.');
+          }
         }
       }
     }
@@ -308,8 +400,9 @@ export function createWatchtowerServer({
   checkIntervalMs = 60_000,
   enableBackgroundLoop = true,
   esploraFetchImpl = fetch,
-  alertFetchImpl = fetch,
+  alertFetchImpl = null,
   dnsLookupImpl = dns.lookup,
+  testAlertCooldownMs = TEST_ALERT_COOLDOWN_MS,
 } = {}) {
   const vaultsDir = path.join(dataDir, 'vaults');
   fs.mkdirSync(vaultsDir, { recursive: true, mode: 0o700 });
@@ -575,6 +668,13 @@ export function createWatchtowerServer({
     if (wave && Array.isArray(wave.packages) && wave.packages.length > 0) {
       for (const pkg of wave.packages) {
         const key = pkg.exit?.txid || pkg.vtxoId;
+        if (pkg.exit?.txid && TXID_HEX_REGEX.test(pkg.exit.txid)) {
+          const alreadyConfirmed = await fetchTxConfirmed(base, pkg.exit.txid);
+          if (alreadyConfirmed) {
+            results.push({ vtxoId: pkg.vtxoId, txid: key, skipped: 'confirmed' });
+            continue;
+          }
+        }
         const lastSent = vault.broadcastedTxids[key] || 0;
         if (now - lastSent < BROADCAST_COOLDOWN_MS) {
           results.push({ vtxoId: pkg.vtxoId, txid: key, skipped: 'cooldown' });
@@ -589,7 +689,7 @@ export function createWatchtowerServer({
             body: JSON.stringify(txHexList),
             signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
           });
-          const body = await res.text();
+          const body = await readTextBounded(res);
           if (res.ok) vault.broadcastedTxids[key] = now;
           results.push({ vtxoId: pkg.vtxoId, txid: key, method: 'package', ok: res.ok, status: res.status, response: body.slice(0, 200) });
         } catch (err) {
@@ -602,6 +702,13 @@ export function createWatchtowerServer({
     for (const tx of fallbackTransactions) {
       if (!isValidRawTxHex(tx?.txHex)) continue;
       const key = tx.txid || tx.txHex.slice(0, 32);
+      if (tx.txid && TXID_HEX_REGEX.test(tx.txid)) {
+        const alreadyConfirmed = await fetchTxConfirmed(base, tx.txid);
+        if (alreadyConfirmed) {
+          results.push({ txid: key, skipped: 'confirmed' });
+          continue;
+        }
+      }
       const lastSent = vault.broadcastedTxids[key] || 0;
       if (now - lastSent < BROADCAST_COOLDOWN_MS) {
         results.push({ txid: key, skipped: 'cooldown' });
@@ -614,7 +721,7 @@ export function createWatchtowerServer({
           body: tx.txHex,
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
-        const body = await res.text();
+        const body = await readTextBounded(res);
         if (res.ok) vault.broadcastedTxids[key] = now;
         results.push({ txid: key, method: 'single-tx', ok: res.ok, status: res.status, response: body.slice(0, 200) });
       } catch (err) {
@@ -624,7 +731,7 @@ export function createWatchtowerServer({
     return results;
   }
 
-  /** SSRF-hardened Zero-Loss alert dispatcher (ntfy.sh / Discord / Slack / JSON webhooks — v1.2) */
+  /** SSRF-hardened Zero-Loss alert dispatcher with DNS-rebinding IP pinning (R5-01) */
   async function sendVaultAlert(vault, { event, title, message, priority = 'high', force = false, overrideUrl = null, overrideFormat = null }) {
     const rawTarget = overrideUrl !== null ? overrideUrl : vault.alertWebhookUrl || '';
     if (!rawTarget) {
@@ -643,6 +750,7 @@ export function createWatchtowerServer({
 
     const parsed = new URL(safeUrl);
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    let pinnedIp = host;
     if (!net.isIP(host)) {
       let records;
       try {
@@ -658,6 +766,7 @@ export function createWatchtowerServer({
           throw new Error('Alert webhook host resolves to a blocked private or loopback IP.');
         }
       }
+      pinnedIp = records[0].address;
     }
 
     const useNtfy =
@@ -671,7 +780,7 @@ export function createWatchtowerServer({
         'Content-Type': 'text/plain; charset=utf-8',
         Title: String(title).replace(/[\r\n]+/g, ' ').slice(0, 120),
         Priority: ['min', 'low', 'default', 'high', 'urgent'].includes(priority) ? priority : 'high',
-        Tags: event === 'exit_wave_broadcast' ? 'rotating_light,shield' : 'bell,shield',
+        Tags: String(event).startsWith('exit_wave_broadcast') ? 'rotating_light,shield' : 'bell,shield',
       };
       body = `${message}\nVault: ${vault.vaultId} (${vault.network})`;
     } else {
@@ -693,13 +802,22 @@ export function createWatchtowerServer({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
     try {
-      const res = await alertFetchImpl(safeUrl, {
-        method: 'POST',
-        headers,
-        body,
-        redirect: 'manual',
-        signal: controller.signal,
-      });
+      const res = alertFetchImpl
+        ? await alertFetchImpl(safeUrl, {
+            method: 'POST',
+            headers,
+            body,
+            redirect: 'manual',
+            signal: controller.signal,
+            resolvedIp: pinnedIp,
+          })
+        : await sendPinnedHttpsPost({
+            parsedUrl: parsed,
+            pinnedIp,
+            headers,
+            body,
+            timeoutMs: FETCH_TIMEOUT_MS,
+          });
       if (res.status >= 300 && res.status < 400) {
         throw new Error('Alert webhook returned a redirect (blocked for SSRF safety).');
       }
@@ -789,7 +907,7 @@ export function createWatchtowerServer({
             const broadcastCount = outcomes.filter((o) => !o.skipped && o.ok !== false).length;
             if (broadcastCount > 0) {
               await sendVaultAlert(vault, {
-                event: 'exit_wave_broadcast',
+                event: `exit_wave_broadcast:wave_${waveIdx}`,
                 title: `Keel Watchtower Broadcast Exit Wave ${waveIdx + 1}`,
                 message: `${urgent.length} VTXO(s) entered the ${leadBlocks}-block expiry window at block #${currentTip}. Broadcasted ${broadcastCount} pre-signed exit package(s) to L1.`,
                 priority: 'urgent',
@@ -929,6 +1047,7 @@ export function createWatchtowerServer({
             alertWebhookUrl: safeAlertWebhook,
             alertFormat: safeAlertFormat,
             lastAlertAtByEvent: existing?.lastAlertAtByEvent || {},
+            lastTestAlertAt: Number(existing?.lastTestAlertAt || 0),
             currentWaveIndex: body.presignedExits !== undefined ? 0 : Number(existing?.currentWaveIndex || 0),
             broadcastedTxids: pruneBroadcastedTxids(existing?.broadcastedTxids),
             lastSyncedAt: new Date().toISOString(),
@@ -993,6 +1112,15 @@ export function createWatchtowerServer({
           if (!verifyBearerHash(bearer, vault.authTokenHash)) {
             return { status: 403, payload: { error: 'Unauthorized vault bearer token.' } };
           }
+          const now = Date.now();
+          const lastTestTs = Number(vault.lastTestAlertAt || 0);
+          if (testAlertCooldownMs > 0 && lastTestTs > 0 && now - lastTestTs < testAlertCooldownMs) {
+            const waitSec = Math.ceil((testAlertCooldownMs - (now - lastTestTs)) / 1000);
+            return {
+              status: 429,
+              payload: { error: `Test alert cooldown active. Wait ${waitSec}s before testing again.` },
+            };
+          }
           let overrideUrl = null;
           let overrideFormat = null;
           try {
@@ -1008,6 +1136,7 @@ export function createWatchtowerServer({
           if (!overrideUrl && !vault.alertWebhookUrl) {
             return { status: 400, payload: { error: 'No alert webhook URL configured for this vault.' } };
           }
+          vault.lastTestAlertAt = now;
           try {
             const resAlert = await sendVaultAlert(vault, {
               event: 'test_alert',
@@ -1021,6 +1150,7 @@ export function createWatchtowerServer({
             writeVaultAtomic(vaultId, vault);
             return { status: 200, payload: { ok: true, ...resAlert } };
           } catch (err) {
+            writeVaultAtomic(vaultId, vault);
             return { status: 400, payload: { error: err.message } };
           }
         });

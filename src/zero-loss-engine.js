@@ -585,3 +585,19 @@ export function validateRemoteServiceUrl(rawUrl, label = 'Server URL') {
   }
   throw new Error(`${label} must use HTTPS (or http://127.0.0.1 for local nodes).`);
 }
+
+/**
+ * Compute maximum safe satoshis that can be boarded from BDK L1 Reserve into Ark
+ * without eating into the required emergency unilateral-exit fee buffer (R5-06).
+ * Preserves at least max(25,000 sats, ceil(exitBroadcastFeeSats * 1.25)).
+ */
+export function computeSafeBoardAmountSats(confirmedOnchainSats, exitBroadcastFeeSats = 0) {
+  const confirmed = Math.max(0, Math.floor(Number(confirmedOnchainSats) || 0));
+  const estExitFee = Math.max(0, Number(exitBroadcastFeeSats) || 0);
+  const requiredReserveSats = Math.max(25_000, Math.ceil(estExitFee * 1.25));
+  const surplus = confirmed - requiredReserveSats;
+  return {
+    boardableSats: surplus >= 1000 ? surplus : 0,
+    requiredReserveSats,
+  };
+}
