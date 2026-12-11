@@ -168,8 +168,13 @@ export class RealBarkSession {
         throw err;
       }
 
-      // Best-effort initial sync (non-fatal if offline)
-      await this.sync().catch((e) => console.warn('Initial sync warning:', e));
+      // Best-effort bounded initial sync so sluggish mobile cellular wakeups never freeze login
+      const bgSync = this.sync().catch((e) => {
+        console.warn('Initial sync warning:', e);
+        return null;
+      });
+      this._pendingInitialSync = bgSync;
+      await Promise.race([bgSync, new Promise((r) => setTimeout(r, 3500))]);
       return this.getSnapshot();
     });
   }

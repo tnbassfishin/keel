@@ -1,6 +1,7 @@
 import QRCode from 'qrcode';
 import {
   RealBarkSession,
+  ensureWasmInitialized,
   createRealMnemonic,
   isValidRealMnemonic,
 } from './bark-wasm-engine.js';
@@ -127,6 +128,8 @@ let unlockFailCount = 0; // progressive client-side passphrase backoff (R2-07, R
 let transientSeedWords = null; // only populated while Seed Checkup modal is open, wiped on close (F-02)
 const pendingUndoTimers = new Map(); // timer -> reservedSats (R4-05)
 let inFlightBroadcastSats = 0;
+let isUnlockInProgress = false;
+let pendingSwUpdate = false;
 
 function getReservedPendingSats() {
   let sum = inFlightBroadcastSats;
@@ -299,11 +302,28 @@ function formatPriceFeedSummary() {
 }
 
 async function registerOfflinePwa() {
-  const APP_VERSION_LABEL = 'v1.2.3';
+  const APP_VERSION_LABEL = 'v1.2.4';
   const updateStatus = (text) => {
     appState.pwaStatus = text;
     const el = document.getElementById('settings-pwa-status');
     if (el) el.textContent = text;
+  };
+
+  const hasGateInput = () =>
+    ['unlock-passphrase', 'create-passphrase', 'restore-passphrase', 'restore-mnemonic'].some((id) => {
+      const el = document.getElementById(id);
+      return Boolean(el && el.value && el.value.length > 0);
+    });
+
+  const isSafeToAutoReload = () => {
+    if (appState.unlocked || isUnlockInProgress || hasGateInput()) return false;
+    try {
+      const last = Number(sessionStorage.getItem('keel_sw_reloaded_at') || 0);
+      if (last > 0 && Date.now() - last < 15_000) return false;
+    } catch {
+      // ignore sessionStorage restrictions
+    }
+    return true;
   };
 
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
@@ -315,13 +335,38 @@ async function registerOfflinePwa() {
     let reloadingForUpdate = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       if (!hadController || reloadingForUpdate) return;
+      // Never kick the user back to the login screen mid-unlock or after unlocking
+      if (!isSafeToAutoReload()) {
+        pendingSwUpdate = true;
+        updateStatus(`${APP_VERSION_LABEL} · Update ready (applies on next unlock)`);
+        if (appState.unlocked) {
+          showToast('Keel update downloaded — will activate on your next unlock.');
+        }
+        return;
+      }
       reloadingForUpdate = true;
+      try { sessionStorage.setItem('keel_sw_reloaded_at', String(Date.now())); } catch { /* ignore */ }
       location.reload();
     });
 
     const base = import.meta.env.BASE_URL || './';
     const swUrl = `${base.endsWith('/') ? base : `${base}/`}sw.js`;
     const reg = await navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' });
+
+    const activateWaitingIfIdle = (worker) => {
+      if (!worker) return;
+      if (isSafeToAutoReload()) {
+        worker.postMessage({ type: 'SKIP_WAITING' });
+      } else {
+        pendingSwUpdate = true;
+        updateStatus(`${APP_VERSION_LABEL} · Update ready (applies on next unlock)`);
+      }
+    };
+
+    if (reg.waiting) {
+      activateWaitingIfIdle(reg.waiting);
+    }
+
     reg.update().catch(() => {});
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
@@ -334,7 +379,9 @@ async function registerOfflinePwa() {
       const installing = reg.installing;
       if (!installing) return;
       installing.addEventListener('statechange', () => {
-        if (installing.state === 'activated') {
+        if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+          activateWaitingIfIdle(installing);
+        } else if (installing.state === 'activated') {
           updateStatus(`${APP_VERSION_LABEL} · Offline shell & WASM cached`);
         }
       });
@@ -1241,6 +1288,17 @@ async function openLiveSession({ mnemonic, watchtowerSecret, network, seedVerifi
 
   // Sync Watchtower smoothly in the background without blocking or janking the initial dashboard reveal
   syncWatchtower().catch(() => {});
+  if (session._pendingInitialSync) {
+    session._pendingInitialSync
+      .then((freshSnap) => {
+        if (freshSnap && appState.unlocked) {
+          appState.snapshot = freshSnap;
+          renderAll();
+          syncWatchtower().catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
 
   clearInterval(autoSyncTimer);
   autoSyncTimer = setInterval(async () => {
@@ -1594,6 +1652,7 @@ function bindEvents() {
 
   // Create New Real Wallet (clears any prior Bark/BDK IndexedDB state — R3-01)
   document.getElementById('btn-create-vault').addEventListener('click', async () => {
+    if (isUnlockInProgress) return;
     const network = document.getElementById('create-network').value;
     const passEl = document.getElementById('create-passphrase');
     const pass = passEl.value;
@@ -1605,6 +1664,7 @@ function bindEvents() {
       return;
     }
     passEl.blur();
+    isUnlockInProgress = true;
     btn.disabled = true;
     try {
       status.textContent = 'Generating real BIP-39 seed via Bark WebAssembly...';
@@ -1619,15 +1679,18 @@ function bindEvents() {
     } catch (err) {
       status.textContent = `Could not create wallet: ${err.message}`;
     } finally {
+      isUnlockInProgress = false;
       btn.disabled = false;
     }
   });
 
   // Unlock Existing Encrypted Vault via Passkey Biometrics (WebAuthn PRF — v1.2)
   document.getElementById('btn-unlock-biometric')?.addEventListener('click', async () => {
+    if (isUnlockInProgress) return;
     const status = document.getElementById('gate-status');
     const bioBtn = document.getElementById('btn-unlock-biometric');
     const passBtn = document.getElementById('btn-unlock-vault');
+    isUnlockInProgress = true;
     bioBtn.disabled = true;
     if (passBtn) passBtn.disabled = true;
     try {
@@ -1645,6 +1708,7 @@ function bindEvents() {
         ? 'Biometric prompt canceled. Try again or enter your passphrase.'
         : err.message;
     } finally {
+      isUnlockInProgress = false;
       bioBtn.disabled = false;
       if (passBtn) passBtn.disabled = false;
     }
@@ -1652,12 +1716,16 @@ function bindEvents() {
 
   // Unlock Existing Encrypted Vault (shared progressive backoff — R2-07, R3-04)
   document.getElementById('btn-unlock-vault').addEventListener('click', async () => {
+    if (isUnlockInProgress) return;
     const passEl = document.getElementById('unlock-passphrase');
     const pass = passEl.value;
     const status = document.getElementById('gate-status');
     const btn = document.getElementById('btn-unlock-vault');
+    const bioBtn = document.getElementById('btn-unlock-biometric');
     passEl.blur();
+    isUnlockInProgress = true;
     btn.disabled = true;
+    if (bioBtn) bioBtn.disabled = true;
     try {
       status.textContent = 'Decrypting IndexedDB vault...';
       const unlocked = await unlockWithBackoff(pass, (msg) => {
@@ -1668,12 +1736,22 @@ function bindEvents() {
     } catch (err) {
       status.textContent = err.message;
     } finally {
+      isUnlockInProgress = false;
       btn.disabled = false;
+      if (bioBtn) bioBtn.disabled = false;
+    }
+  });
+
+  document.getElementById('unlock-passphrase')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      document.getElementById('btn-unlock-vault')?.click();
     }
   });
 
   // Restore from 12-word phrase or .keelvault / .barkvault encrypted capsule (R3-01, R3-05)
   document.getElementById('btn-restore-vault').addEventListener('click', async () => {
+    if (isUnlockInProgress) return;
     const network = document.getElementById('restore-network').value;
     const fileInput = document.getElementById('restore-capsule-file');
     const passEl = document.getElementById('restore-passphrase');
@@ -1688,6 +1766,7 @@ function bindEvents() {
     }
     passEl.blur();
     mnemEl.blur();
+    isUnlockInProgress = true;
     btn.disabled = true;
     try {
       let mnemonic = mnemEl.value.trim();
@@ -1733,6 +1812,7 @@ function bindEvents() {
     } catch (err) {
       status.textContent = `Restore failed: ${err.message}`;
     } finally {
+      isUnlockInProgress = false;
       btn.disabled = false;
     }
   });
@@ -2563,6 +2643,7 @@ async function boot() {
   renderBiometricAndAlertsUi();
   renderContacts();
   registerOfflinePwa();
+  ensureWasmInitialized().catch(() => {});
   refreshBtcUsdRate();
   clearInterval(priceTimer);
   priceTimer = setInterval(() => {

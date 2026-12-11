@@ -5,7 +5,7 @@
  * - Strictly NEVER caches cross-origin requests, Watchtower API calls, or non-GET requests
  */
 
-const APP_VERSION = 'v1.2.3';
+const APP_VERSION = 'v1.2.4';
 const WASM_HASH_PREFIX = 'b0d70f9e2f81';
 const CACHE_NAME = `keel-shell-${APP_VERSION}-${WASM_HASH_PREFIX}`;
 
@@ -37,7 +37,6 @@ self.addEventListener('install', (event) => {
           )
         )
       )
-      .then(() => self.skipWaiting())
   );
 });
 
