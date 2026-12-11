@@ -1260,6 +1260,48 @@ html, body {
   color: #ffffff;
 }
 
+/* Camera QR Scanner Modal */
+.qr-scanner-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #11100e;
+  border: 1px solid var(--border-strong);
+  display: grid;
+  place-items: center;
+}
+
+.qr-scanner-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.qr-reticle {
+  position: absolute;
+  width: 58%;
+  aspect-ratio: 1 / 1;
+  max-width: 210px;
+  border-radius: 14px;
+  border: 2px solid rgba(242, 153, 56, 0.85);
+  box-shadow: 0 0 0 9999px rgba(17, 16, 14, 0.42);
+  pointer-events: none;
+}
+
+.dest-input-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.dest-input-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
 @media (max-width: 860px) {
   .app-shell {
     grid-template-columns: 1fr;

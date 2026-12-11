@@ -271,13 +271,16 @@ export function isValidOnchainAddressForNetwork(address, network) {
 }
 
 /** Format satoshis cleanly according to user display preference */
-export function formatAmount(sats, unit = 'sats') {
+export function formatAmount(sats, unit = 'sats', btcUsdRate = BARK_CONSTANTS.BTC_USD_RATE) {
   const n = Math.round(Number(sats) || 0);
   if (unit === 'btc') {
     return `${(n / 1e8).toFixed(8)} BTC`;
   }
   if (unit === 'usd') {
-    const usd = (n / 1e8) * BARK_CONSTANTS.BTC_USD_RATE;
+    const rate = Number.isFinite(Number(btcUsdRate)) && Number(btcUsdRate) > 0
+      ? Number(btcUsdRate)
+      : BARK_CONSTANTS.BTC_USD_RATE;
+    const usd = (n / 1e8) * rate;
     return `~$${usd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   }
   return `${n.toLocaleString('en-US')} sats`;

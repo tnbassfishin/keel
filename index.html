@@ -5,7 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="referrer" content="no-referrer" />
   <meta name="theme-color" content="#161412" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'none';" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Keel" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none';" />
   <title>Keel — Zero-Loss Bitcoin Wallet</title>
   <meta name="description" content="Keel is a calm, self-custodial Bitcoin Ark & Lightning wallet built on Bark with zero-loss protections: delegated auto-refresh, pre-signed offline emergency exits, encrypted capsules, and mistake-proof sends." />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -344,7 +347,7 @@
               <div class="protection-top">
                 <div>
                   <h3 class="protection-title">3. Encrypted Recovery Capsule</h3>
-                  <p class="protection-desc">Real BIP-39 phrase + VTXO xpub + serialized VTXOs + pre-signed exits sealed with AES-256-GCM (210k PBKDF2).</p>
+                  <p class="protection-desc">Real BIP-39 phrase + VTXO xpub + serialized VTXOs + pre-signed exits sealed with AES-256-GCM (600k PBKDF2 + AAD).</p>
                 </div>
                 <span class="pill-status warn" id="pill-backup-status">Verify Seed</span>
               </div>
@@ -477,9 +480,17 @@
               <span style="color:var(--ink-secondary);">BDK L1 Exit Reserve Address</span>
               <span class="mono" id="settings-l1-addr" style="word-break:break-all;text-align:right;">&mdash;</span>
             </div>
-            <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;">
+            <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-hairline);">
               <span style="color:var(--ink-secondary);">Mailbox Identifier</span>
               <span class="mono" id="settings-mailbox" style="word-break:break-all;text-align:right;">&mdash;</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-hairline);">
+              <span style="color:var(--ink-secondary);">BTC/USD Price Feed</span>
+              <span class="mono" id="settings-price-feed" style="text-align:right;">&mdash;</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;">
+              <span style="color:var(--ink-secondary);">Offline PWA Cache</span>
+              <span class="mono" id="settings-pwa-status" style="text-align:right;">Checking...</span>
             </div>
           </div>
 
@@ -514,8 +525,11 @@
       </div>
 
       <div class="field">
-        <label for="send-dest">Paste Ark address, Lightning invoice/address, Bitcoin address, or BIP-321 URI</label>
-        <input class="input input-mono" id="send-dest" type="text" placeholder="tark1..., lntbs..., user@domain, tb1p..., or bitcoin:..." autocomplete="off" />
+        <label for="send-dest">Paste or scan Ark address, Lightning invoice/address, Bitcoin address, or BIP-321 URI</label>
+        <div class="dest-input-row">
+          <input class="input input-mono" id="send-dest" type="text" placeholder="tark1..., lntbs..., user@domain, tb1p..., or bitcoin:..." autocomplete="off" />
+          <button class="btn btn-secondary btn-sm" id="btn-open-qr-scan" type="button" aria-label="Scan QR Code" style="flex-shrink:0;">Scan QR</button>
+        </div>
       </div>
 
       <div class="preset-chips">
@@ -544,6 +558,27 @@
         <span class="hold-progress" id="send-hold-progress"></span>
         <span class="hold-label" id="send-btn-label">Enter destination &amp; amount</span>
       </button>
+    </div>
+  </div>
+
+  <!-- MODAL: CAMERA QR SCANNER -->
+  <div class="modal-backdrop" id="modal-qr-scanner" role="dialog" aria-modal="true" aria-labelledby="qr-scan-title">
+    <div class="modal" style="max-width:440px;">
+      <div class="modal-header">
+        <h2 class="modal-title" id="qr-scan-title">Scan Payment QR</h2>
+        <button class="icon-close" data-close-modal="modal-qr-scanner" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div class="qr-scanner-stage">
+        <video class="qr-scanner-video" id="qr-video" muted playsinline></video>
+        <div class="qr-reticle" aria-hidden="true"></div>
+      </div>
+      <div id="qr-scan-status" style="font-size:12.5px;color:var(--ink-secondary);text-align:center;">Point camera at a Bitcoin, Ark, Lightning, or BIP-321 QR code.</div>
+      <div class="button-group" style="justify-content:space-between;">
+        <button class="btn btn-secondary btn-sm" id="btn-qr-flip" type="button">Flip Camera</button>
+        <label class="btn btn-secondary btn-sm" for="qr-file-input" style="cursor:pointer;">Scan QR Image</label>
+        <input id="qr-file-input" type="file" accept="image/*" style="display:none;" />
+        <button class="btn btn-ghost" data-close-modal="modal-qr-scanner" type="button">Cancel</button>
+      </div>
     </div>
   </div>
 

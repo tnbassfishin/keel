@@ -25,6 +25,8 @@ import {
   containsForbiddenSecrets,
   isValidRawTxHex,
 } from '../watchtower/server.js';
+import { parseScannedPaymentPayload } from '../src/qr-scanner.js';
+import { fetchLiveBtcUsdRate, isValidBtcUsdRate } from '../src/price-feed.js';
 
 const VALID_TX_HEX_WAVE0 = '02000000' + 'ab'.repeat(80);
 const VALID_TX_HEX_WAVE1 = '02000000' + 'cd'.repeat(80);
@@ -508,3 +510,90 @@ describe('Hardened Zero-Trust Watchtower Server', () => {
     }
   });
 });
+
+describe('QR Scanner Parser, Live BTC/USD Feed & Offline PWA', () => {
+  it('parses BIP-321 URIs, strips lightning: prefixes, flags spoofs, and rejects oversized QR payloads', () => {
+    const bip321 = parseScannedPaymentPayload(
+      'bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.00025&ark=tark1test&message=Coffee'
+    );
+    assert.equal(bip321.amountSats, 25000);
+    assert.equal(bip321.note, 'Coffee');
+    assert.equal(bip321.safety.safe, true);
+
+    const ln = parseScannedPaymentPayload('LIGHTNING:lntbs10u1testinvoice');
+    assert.equal(ln.destination, 'lntbs10u1testinvoice');
+    assert.equal(ln.amountSats, null);
+
+    const spoof = parseScannedPaymentPayload('s\u0430toshi@trustedwallet.com');
+    assert.equal(spoof.safety.safe, false);
+
+    assert.throws(() => parseScannedPaymentPayload('   '), /empty/);
+    assert.throws(() => parseScannedPaymentPayload('a'.repeat(5000)), /maximum safe length/);
+  });
+
+  it('fetches live BTC/USD rate, falls back to secondary, and falls back to offline cache/static rate', async () => {
+    const memStore = new Map();
+    const mockStorage = {
+      getItem: (k) => memStore.get(k) ?? null,
+      setItem: (k, v) => memStore.set(k, v),
+    };
+
+    // 1. Primary mempool.space succeeds and caches
+    const live = await fetchLiveBtcUsdRate({
+      storage: mockStorage,
+      fetchImpl: async (url) => {
+        if (String(url).includes('mempool.space')) {
+          return new Response(JSON.stringify({ USD: 88500 }), { status: 200 });
+        }
+        return new Response('err', { status: 500 });
+      },
+    });
+    assert.equal(live.status, 'live');
+    assert.equal(live.rate, 88500);
+    assert.equal(live.source, 'mempool.space');
+
+    // 2. Primary fails -> secondary Gemini succeeds
+    const secondary = await fetchLiveBtcUsdRate({
+      storage: mockStorage,
+      fetchImpl: async (url) => {
+        if (String(url).includes('gemini.com')) {
+          return new Response(JSON.stringify({ last: '89123.45' }), { status: 200 });
+        }
+        throw new Error('network down');
+      },
+    });
+    assert.equal(secondary.status, 'live');
+    assert.equal(secondary.rate, 89123.45);
+    assert.equal(secondary.source, 'gemini');
+
+    // 3. Offline -> returns last cached rate
+    const cached = await fetchLiveBtcUsdRate({
+      storage: mockStorage,
+      fetchImpl: async () => {
+        throw new Error('offline');
+      },
+    });
+    assert.equal(cached.status, 'cached');
+    assert.equal(cached.rate, 89123.45);
+
+    // 4. Offline + empty cache -> static fallback
+    const emptyStorage = { getItem: () => null, setItem: () => {} };
+    const fallback = await fetchLiveBtcUsdRate({
+      storage: emptyStorage,
+      fetchImpl: async () => new Response(JSON.stringify({ USD: -5 }), { status: 200 }),
+    });
+    assert.equal(fallback.status, 'fallback');
+    assert.equal(isValidBtcUsdRate(fallback.rate), true);
+    assert.equal(isValidBtcUsdRate(-10), false);
+    assert.equal(isValidBtcUsdRate('NaN'), false);
+  });
+
+  it('ships a subpath-safe offline PWA Service Worker that never caches cross-origin or Watchtower API traffic', () => {
+    const swSrc = fs.readFileSync(path.resolve('public/sw.js'), 'utf8');
+    assert.ok(swSrc.includes('bark_ffi_wasm_bg.wasm'), 'SW must precache Bark WASM');
+    assert.ok(swSrc.includes('url.origin !== self.location.origin'), 'SW must skip cross-origin traffic');
+    assert.ok(swSrc.includes('/watchtower-api/'), 'SW must never cache Watchtower API');
+    assert.ok(swSrc.includes('self.registration.scope'), 'SW must resolve URLs relative to scope for subpath deploys');
+  });
+});
+

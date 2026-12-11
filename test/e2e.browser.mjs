@@ -1,0 +1,238 @@
+/**
+ * Keel Automated Headless Chromium E2E Test Suite
+ * Runs locally and in GitHub Actions CI against the production Vite build (`dist/`).
+ *
+ * Verifies:
+ *  - Clean boot with zero uncaught page/console errors
+ *  - Static asset & verified WASM serving (`bark_ffi_wasm_bg.wasm`, `manifest.webmanifest`, `sw.js`)
+ *  - Offline PWA Service Worker registration
+ *  - Live BTC/USD price feed fetch & localStorage offline caching
+ *  - Passphrase length guardrails (Signet 6+ / Mainnet 10+)
+ *  - Camera QR Scanner modal graceful fallback + real QR PNG image decoding (BIP-321 -> Send form)
+ *  - Homoglyph spoof attack shield keeping Send strictly disabled in DOM
+ *  - Destructive WIPE modal confirmation guard
+ */
+
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import QRCode from 'qrcode';
+import { chromium } from 'playwright-core';
+
+const DIST_DIR = path.resolve('dist');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.wasm': 'application/wasm',
+};
+
+function startStaticDistServer() {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const reqPath = new URL(req.url, 'http://127.0.0.1').pathname;
+      const safeRel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
+      let filePath = path.join(DIST_DIR, safeRel);
+      if (!filePath.startsWith(DIST_DIR)) {
+        res.writeHead(403);
+        return res.end('Forbidden');
+      }
+      if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        filePath = path.join(DIST_DIR, 'index.html');
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+      fs.createReadStream(filePath).pipe(res);
+    });
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({ server, baseUrl: `http://127.0.0.1:${port}` });
+    });
+  });
+}
+
+function resolveChromeExecutable() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return undefined;
+}
+
+describe('Keel Headless Browser E2E Suite', () => {
+  let server;
+  let baseUrl;
+  let browser;
+  let tmpQrPath;
+
+  before(async () => {
+    assert.ok(fs.existsSync(path.join(DIST_DIR, 'index.html')), 'Run `npm run build` before `npm run test:e2e`.');
+    ({ server, baseUrl } = await startStaticDistServer());
+
+    const executablePath = resolveChromeExecutable();
+    browser = await chromium.launch({
+      headless: true,
+      executablePath,
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
+    });
+
+    // Generate a real scannable BIP-321 QR code PNG for end-to-end QR decoding test
+    tmpQrPath = path.join(os.tmpdir(), `keel-e2e-qr-${Date.now()}.png`);
+    await QRCode.toFile(
+      tmpQrPath,
+      'bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.00025&message=Keel%20E2E',
+      { width: 320, margin: 2 }
+    );
+  });
+
+  after(async () => {
+    if (browser) await browser.close();
+    if (server) await new Promise((r) => server.close(r));
+    if (tmpQrPath && fs.existsSync(tmpQrPath)) fs.unlinkSync(tmpQrPath);
+  });
+
+  it('boots cleanly with zero errors, registers PWA Service Worker, and caches live BTC/USD rate', async () => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    // Mock mempool.space deterministically for CI stability
+    await page.route('https://mempool.space/api/v1/prices', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'Access-Control-Allow-Origin': '*' },
+        body: JSON.stringify({ time: Math.floor(Date.now() / 1000), USD: 91234 }),
+      });
+    });
+
+    await page.goto(baseUrl, { waitUntil: 'networkidle' });
+
+    assert.equal(await page.title(), 'Keel — Zero-Loss Bitcoin Wallet');
+    assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`);
+
+    // Verify WASM binary, manifest, and Service Worker are served cleanly
+    const [wasmStatus, swStatus, manifestStatus] = await page.evaluate(async () => {
+      const r1 = await fetch('./bark_ffi_wasm_bg.wasm', { method: 'HEAD' });
+      const r2 = await fetch('./sw.js', { method: 'HEAD' });
+      const r3 = await fetch('./manifest.webmanifest', { method: 'HEAD' });
+      return [r1.status, r2.status, r3.status];
+    });
+    assert.equal(wasmStatus, 200);
+    assert.equal(swStatus, 200);
+    assert.equal(manifestStatus, 200);
+
+    // Wait for Service Worker registration & price cache population
+    await page.waitForFunction(() => Boolean(localStorage.getItem('keel_btc_usd_cache_v1')), { timeout: 5000 });
+    const cachedPrice = await page.evaluate(() => JSON.parse(localStorage.getItem('keel_btc_usd_cache_v1')));
+    assert.equal(cachedPrice.rate, 91234);
+    assert.equal(cachedPrice.source, 'mempool.space');
+
+    const swRegistered = await page.evaluate(async () => {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      return regs.some((r) => r.active || r.installing || r.waiting);
+    });
+    assert.equal(swRegistered, true, 'Service worker should register cleanly');
+
+    await context.close();
+  });
+
+  it('enforces Signet/Mainnet passphrase guardrails on the Vault Gate', async () => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.route('https://mempool.space/api/v1/prices', (r) => r.abort());
+    await page.route('https://api.gemini.com/v1/pubticker/btcusd', (r) => r.abort());
+
+    await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+
+    // Signet < 6 chars rejected
+    await page.fill('#create-passphrase', '123');
+    await page.click('#btn-create-vault');
+    const signetMsg = await page.textContent('#gate-status');
+    assert.match(signetMsg, /at least 6 characters/i);
+
+    // Mainnet < 10 chars rejected
+    await page.selectOption('#create-network', 'Bitcoin');
+    await page.fill('#create-passphrase', '12345678');
+    await page.click('#btn-create-vault');
+    const mainnetMsg = await page.textContent('#gate-status');
+    assert.match(mainnetMsg, /at least 10 characters/i);
+
+    await context.close();
+  });
+
+  it('decodes a real BIP-321 QR image into the Send modal, blocks homoglyph spoofing, and guards Wipe modal', async () => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.route('https://mempool.space/api/v1/prices', (r) => r.abort());
+    await page.route('https://api.gemini.com/v1/pubticker/btcusd', (r) => r.abort());
+    await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+
+    // Dismiss gate visually in DOM so we can exercise Send, QR Scanner, Spoof Shield & Wipe modals cleanly without network Ark dependency
+    await page.evaluate(() => {
+      document.getElementById('vault-gate').classList.remove('open');
+    });
+
+    // Open Send modal -> open Camera QR Scanner modal
+    await page.click('#btn-open-send');
+    assert.equal(await page.evaluate(() => document.getElementById('modal-send').classList.contains('open')), true);
+
+    await page.click('#btn-open-qr-scan');
+    assert.equal(await page.evaluate(() => document.getElementById('modal-qr-scanner').classList.contains('open')), true);
+
+    // Upload the generated BIP-321 QR code PNG -> jsQR decodes -> populates Send form
+    await page.setInputFiles('#qr-file-input', tmpQrPath);
+    await page.waitForFunction(
+      () => document.getElementById('send-dest').value.includes('tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx'),
+      { timeout: 5000 }
+    );
+
+    assert.equal(await page.inputValue('#send-amount'), '25000');
+    assert.equal(await page.inputValue('#send-note'), 'Keel E2E');
+    assert.equal(
+      await page.evaluate(() => document.getElementById('modal-qr-scanner').classList.contains('open')),
+      false,
+      'QR scanner modal should auto-close after successful decode'
+    );
+
+    // Click Test Spoof Attack -> critical warning shown & Send button stays disabled
+    await page.click('[data-preset="spoof"]');
+    await page.waitForFunction(
+      () => document.getElementById('send-safety-feedback').textContent.includes('Look-alike character spoofing'),
+      { timeout: 5000 }
+    );
+    assert.equal(await page.isDisabled('#btn-confirm-send'), true);
+
+    // Close Send modal and test WIPE modal confirmation guardrail
+    await page.click('[data-close-modal="modal-send"]');
+    await page.click('[data-view="connect"]');
+    await page.click('#btn-wipe-vault');
+    assert.equal(await page.isDisabled('#btn-confirm-wipe'), true);
+    await page.fill('#wipe-confirm-input', 'wipe');
+    assert.equal(await page.isDisabled('#btn-confirm-wipe'), true);
+    await page.fill('#wipe-confirm-input', 'WIPE');
+    assert.equal(await page.isDisabled('#btn-confirm-wipe'), false);
+
+    assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`);
+    await context.close();
+  });
+});

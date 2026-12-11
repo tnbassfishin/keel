@@ -27,12 +27,22 @@ import {
   escapeHtml,
   formatAmount,
 } from './zero-loss-engine.js';
+import {
+  QrCameraScanner,
+  parseScannedPaymentPayload,
+  decodeQrFromImageFile,
+} from './qr-scanner.js';
+import { fetchLiveBtcUsdRate, loadCachedBtcUsdRate } from './price-feed.js';
 
 const session = new RealBarkSession();
+const qrScanner = new QrCameraScanner();
 const isStaticGithubPages = typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
 const defaultWatchtowerUrl = isStaticGithubPages ? '' : '/watchtower-api';
 const watchtower = new WatchtowerClient(defaultWatchtowerUrl || '/watchtower-api');
 const AUTO_LOCK_IDLE_MS = 15 * 60 * 1000; // 15-minute idle vault auto-lock
+const PRICE_REFRESH_MS = 5 * 60 * 1000; // 5-minute background BTC/USD refresh
+
+const initialCachedRate = loadCachedBtcUsdRate();
 
 const appState = {
   theme: localStorage.getItem('bark_theme') || 'light',
@@ -45,6 +55,10 @@ const appState = {
   selectedVtxoId: null,
   watchtowerVaultId: '',
   sessionAesKey: null, // non-extractable WebCrypto key for encrypted local exit snapshots (F-02)
+  btcUsd: initialCachedRate
+    ? { rate: initialCachedRate.rate, status: 'cached', source: initialCachedRate.source, updatedAt: initialCachedRate.updatedAt }
+    : { rate: BARK_CONSTANTS.BTC_USD_RATE, status: 'fallback', source: 'static', updatedAt: 0 },
+  pwaStatus: 'Checking...',
   watchtowerStatus: {
     mode: 'local', // 'local' | 'remote' | 'remote-error'
     online: false,
@@ -73,6 +87,7 @@ let holdProgressPct = 0;
 let parseDebounce = null;
 let recvDebounce = null;
 let autoSyncTimer = null;
+let priceTimer = null;
 let idleLockTimer = null;
 let sendEvalSeq = 0; // monotonic sequence ID to eliminate async parse races (F-03)
 let transientSeedWords = null; // only populated while Seed Checkup modal is open, wiped on close (F-02)
@@ -109,9 +124,11 @@ function clearTransientSeedModal() {
 }
 
 async function lockAndClearSession() {
+  qrScanner.stop();
   cancelAllPendingUndoTimers();
   clearTransientSeedModal();
   clearInterval(autoSyncTimer);
+  clearInterval(priceTimer);
   clearTimeout(idleLockTimer);
   appState.unlocked = false;
   appState.sessionAesKey = null;
@@ -120,6 +137,56 @@ async function lockAndClearSession() {
   watchtower.setAuthToken('');
   await session.close();
   location.reload();
+}
+
+async function refreshBtcUsdRate() {
+  const next = await fetchLiveBtcUsdRate();
+  appState.btcUsd = next;
+  if (appState.snapshot) {
+    renderAll();
+  } else {
+    const el = document.getElementById('settings-price-feed');
+    if (el) el.textContent = formatPriceFeedSummary();
+  }
+  return next;
+}
+
+function formatPriceFeedSummary() {
+  const p = appState.btcUsd;
+  const priceStr = `$${Number(p.rate).toLocaleString('en-US', { maximumFractionDigits: 0 })}/BTC`;
+  if (p.status === 'live') return `${priceStr} · live (${p.source})`;
+  if (p.status === 'cached') return `${priceStr} · cached offline (${p.source})`;
+  return `${priceStr} · static fallback`;
+}
+
+async function registerOfflinePwa() {
+  const updateStatus = (text) => {
+    appState.pwaStatus = text;
+    const el = document.getElementById('settings-pwa-status');
+    if (el) el.textContent = text;
+  };
+
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    updateStatus('Unavailable in this browser');
+    return;
+  }
+  try {
+    const base = import.meta.env.BASE_URL || './';
+    const swUrl = `${base.endsWith('/') ? base : `${base}/`}sw.js`;
+    const reg = await navigator.serviceWorker.register(swUrl);
+    updateStatus(reg.active ? 'Offline shell & WASM cached' : 'Installing offline cache...');
+    reg.addEventListener('updatefound', () => {
+      const installing = reg.installing;
+      if (!installing) return;
+      installing.addEventListener('statechange', () => {
+        if (installing.state === 'activated') {
+          updateStatus('Offline shell & WASM cached');
+        }
+      });
+    });
+  } catch {
+    updateStatus('Standard web mode');
+  }
 }
 
 function resetIdleAutoLock() {
@@ -169,6 +236,7 @@ function openModal(id) {
 }
 function closeModal(id) {
   document.getElementById(id).classList.remove('open');
+  if (id === 'modal-qr-scanner') qrScanner.stop();
   if (id === 'modal-seed') clearTransientSeedModal();
   if (id === 'modal-capsule') {
     const vp = document.getElementById('capsule-vault-pass');
@@ -324,9 +392,18 @@ function renderAll() {
     : 'Server Offline (L1 Safe)';
 
   // Home Hero
-  document.getElementById('hero-balance').textContent = formatAmount(combinedSats, appState.unit);
+  const liveRate = appState.btcUsd.rate;
+  const rateSuffix =
+    appState.btcUsd.status === 'live'
+      ? `USD · $${Math.round(liveRate).toLocaleString('en-US')}/BTC live`
+      : appState.btcUsd.status === 'cached'
+        ? `USD · $${Math.round(liveRate).toLocaleString('en-US')}/BTC cached`
+        : 'USD est.';
+  document.getElementById('hero-balance').textContent = formatAmount(combinedSats, appState.unit, liveRate);
   document.getElementById('hero-fiat-equiv').textContent =
-    appState.unit === 'usd' ? formatAmount(combinedSats, 'sats') : `${formatAmount(combinedSats, 'usd')} USD est.`;
+    appState.unit === 'usd'
+      ? `${formatAmount(combinedSats, 'sats')} · ${rateSuffix}`
+      : `${formatAmount(combinedSats, 'usd', liveRate)} ${rateSuffix}`;
   document.getElementById('hero-breakdown').textContent =
     `${arkSpendable.toLocaleString('en-US')} Ark spendable · ${onchainBal.toLocaleString('en-US')} L1 Exit Reserve`;
 
@@ -476,6 +553,10 @@ function renderAll() {
   document.getElementById('settings-ark-addr').textContent = snap.arkAddress || '—';
   document.getElementById('settings-l1-addr').textContent = snap.onchainAddress || '—';
   document.getElementById('settings-mailbox').textContent = snap.debugInfo?.mailboxId || '—';
+  const priceEl = document.getElementById('settings-price-feed');
+  if (priceEl) priceEl.textContent = formatPriceFeedSummary();
+  const pwaEl = document.getElementById('settings-pwa-status');
+  if (pwaEl) pwaEl.textContent = appState.pwaStatus;
   const wtSettingsInput = document.getElementById('input-watchtower-url');
   if (document.activeElement !== wtSettingsInput) wtSettingsInput.value = appState.settings.watchtowerUrl;
 
@@ -1119,6 +1200,70 @@ function bindEvents() {
   };
   document.getElementById('send-dest').addEventListener('input', invalidateAndDebounceSend);
   document.getElementById('send-amount').addEventListener('input', invalidateAndDebounceSend);
+
+  // Camera & Image QR Scanner on Send
+  const applyScannedQrText = (rawText) => {
+    try {
+      const parsed = parseScannedPaymentPayload(rawText);
+      const destEl = document.getElementById('send-dest');
+      const amtEl = document.getElementById('send-amount');
+      const noteEl = document.getElementById('send-note');
+      destEl.value = parsed.destination;
+      if (parsed.amountSats) amtEl.value = String(parsed.amountSats);
+      if (parsed.note) noteEl.value = parsed.note;
+      closeModal('modal-qr-scanner');
+      showToast(
+        parsed.amountSats
+          ? `Scanned QR (${parsed.amountSats.toLocaleString('en-US')} sats)`
+          : 'QR payment request scanned!'
+      );
+      evaluateSendForm();
+    } catch (err) {
+      document.getElementById('qr-scan-status').textContent = err.message;
+    }
+  };
+
+  const startCameraScanner = async (facingMode) => {
+    const statusEl = document.getElementById('qr-scan-status');
+    const videoEl = document.getElementById('qr-video');
+    statusEl.textContent = 'Starting camera...';
+    try {
+      await qrScanner.start(videoEl, {
+        facingMode,
+        onResult: (text) => applyScannedQrText(text),
+        onError: (err) => {
+          statusEl.textContent = err.message;
+        },
+      });
+      statusEl.textContent = 'Align a Bitcoin, Ark, Lightning, or BIP-321 QR code inside the frame.';
+    } catch {
+      // Friendly error already displayed in statusEl via onError
+    }
+  };
+
+  document.getElementById('btn-open-qr-scan').addEventListener('click', () => {
+    openModal('modal-qr-scanner');
+    startCameraScanner('environment');
+  });
+
+  document.getElementById('btn-qr-flip').addEventListener('click', () => {
+    const nextFacing = qrScanner.facingMode === 'environment' ? 'user' : 'environment';
+    startCameraScanner(nextFacing);
+  });
+
+  document.getElementById('qr-file-input').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const statusEl = document.getElementById('qr-scan-status');
+    statusEl.textContent = 'Decoding QR image...';
+    try {
+      const text = await decodeQrFromImageFile(file);
+      applyScannedQrText(text);
+    } catch (err) {
+      statusEl.textContent = err.message;
+    }
+  });
   document.querySelectorAll('[data-preset]').forEach((chip) => {
     chip.addEventListener('click', () => {
       const destEl = document.getElementById('send-dest');
@@ -1441,6 +1586,12 @@ function bindEvents() {
 async function boot() {
   applyTheme();
   bindEvents();
+  registerOfflinePwa();
+  refreshBtcUsdRate();
+  clearInterval(priceTimer);
+  priceTimer = setInterval(() => {
+    if (navigator.onLine !== false) refreshBtcUsdRate();
+  }, PRICE_REFRESH_MS);
   ['pointerdown', 'keydown', 'touchstart'].forEach((evt) => {
     window.addEventListener(evt, resetIdleAutoLock, { passive: true });
   });

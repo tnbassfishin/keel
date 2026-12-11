@@ -29,3 +29,6 @@ jobs:
 
       - name: Verify WASM checksum & production build
         run: npm run build
+
+      - name: Run headless Chromium E2E tests
+        run: npm run test:e2e
