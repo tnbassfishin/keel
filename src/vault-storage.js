@@ -114,4 +114,16 @@ export async function unlockEncryptedVault(passphrase) {
 
 export async function clearEncryptedVault() {
   await idbDelete(VAULT_RECORD_KEY);
+  await idbDelete('local_exit_snapshot');
+}
+
+export async function saveLocalExitSnapshot(bundle) {
+  await idbPut('local_exit_snapshot', {
+    ...bundle,
+    savedAt: new Date().toISOString(),
+  });
+}
+
+export async function getLocalExitSnapshot() {
+  return idbGet('local_exit_snapshot');
 }

@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: bark-zero-trust-watchtower
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: "node watchtower/server.js"
+    healthCheckPath: /health
+    envVars:
+      - key: WATCHTOWER_HOST
+        value: 0.0.0.0

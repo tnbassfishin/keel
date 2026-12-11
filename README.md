@@ -20,6 +20,14 @@ Run both the production Bark WASM PWA (port `8080`) and the Zero-Trust Watchtowe
 docker compose up --build -d
 ```
 
+## Optional 24/7 Watchtower Deployment (Zero Cloudflare)
+
+On GitHub Pages, the wallet automatically runs in **Local Guardian** mode (caching pre-signed exits in IndexedDB with zero server needed). To add 24/7 offline Watchtower monitoring:
+
+- **Render (Free Tier):** Connect this GitHub repo as a Blueprint—`render.yaml` is already configured. Paste your `https://*.onrender.com` URL into **Safety Shield → Pre-Signed Exit & Watchtower → Connect**.
+- **Fly.io:** Run `fly launch --copy-config` (uses `fly.toml` with a persistent volume).
+- **Home Server / VPS:** Run `docker compose up --build -d`.
+
 ## Running Locally (Dev Mode)
 
 Start the Zero-Trust Watchtower and the Vite WASM dev server in two terminals:

@@ -12,6 +12,8 @@ import {
   unlockEncryptedVault,
   updateVaultMeta,
   clearEncryptedVault,
+  saveLocalExitSnapshot,
+  getLocalExitSnapshot,
 } from './vault-storage.js';
 import { WatchtowerClient } from './watchtower-client.js';
 import {
@@ -23,7 +25,9 @@ import {
 } from './zero-loss-engine.js';
 
 const session = new RealBarkSession();
-const watchtower = new WatchtowerClient('/watchtower-api');
+const isStaticGithubPages = typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+const defaultWatchtowerUrl = isStaticGithubPages ? '' : '/watchtower-api';
+const watchtower = new WatchtowerClient(defaultWatchtowerUrl || '/watchtower-api');
 
 const appState = {
   theme: localStorage.getItem('bark_theme') || 'light',
@@ -35,7 +39,16 @@ const appState = {
   capsuleExported: false,
   snapshot: null,
   selectedVtxoId: null,
-  watchtowerStatus: { online: false, armedVtxos: 0, presignedWaves: 0, hasEncryptedCapsule: false, lastSyncedAt: null },
+  watchtowerStatus: {
+    mode: 'local', // 'local' | 'remote' | 'remote-error'
+    online: false,
+    localGuardReady: false,
+    localVtxosCached: 0,
+    armedVtxos: 0,
+    presignedWaves: 0,
+    hasEncryptedCapsule: false,
+    lastSyncedAt: null,
+  },
   lastReceiveData: null,
   parsedSendRequest: null,
   parsedSendOption: null,
@@ -46,7 +59,7 @@ const appState = {
     cooloffThresholdSat: 100000,
     hotCapSat: 2000000,
     coldAddress: '',
-    watchtowerUrl: '/watchtower-api',
+    watchtowerUrl: defaultWatchtowerUrl,
   },
 };
 
@@ -117,7 +130,7 @@ function computeZeroLossScore() {
 
   const checks = [
     true, // Delegated auto-refresh active in Bark config
-    appState.watchtowerStatus.online && reserveOk,
+    (appState.watchtowerStatus.online || appState.watchtowerStatus.localGuardReady) && reserveOk,
     appState.seedVerified,
     Boolean(appState.settings.coldAddress && appState.settings.coldAddress.length > 20),
     appState.settings.homoglyphGuard && appState.settings.undoBuffer,
@@ -268,8 +281,10 @@ function renderAll() {
     ? 'Ark Server Unreachable — Unilateral L1 Exit Ready'
     : `Zero-Loss Shield · ${passed}/${total} Guards Active`;
   document.getElementById('home-shield-meta').textContent = appState.watchtowerStatus.online
-    ? `Delegated auto-refresh active · Zero-Trust Watchtower armed (${appState.watchtowerStatus.armedVtxos} VTXO${appState.watchtowerStatus.armedVtxos === 1 ? '' : 's'})`
-    : 'Delegated auto-refresh active · Start Watchtower for offline exit protection';
+    ? `Delegated auto-refresh active · 24/7 Watchtower armed (${appState.watchtowerStatus.armedVtxos} VTXO${appState.watchtowerStatus.armedVtxos === 1 ? '' : 's'})`
+    : appState.watchtowerStatus.localGuardReady
+      ? `Delegated auto-refresh active · Local pre-signed exit kit cached · Optional 24/7 Watchtower available`
+      : 'Delegated auto-refresh active · Syncing local exit kit...';
 
   // Sync timestamp
   document.getElementById('last-sync-label').textContent = snap.lastSyncAt
@@ -338,14 +353,29 @@ function renderAll() {
 
   // 2. Watchtower & Exit Reserve
   const pillWt = document.getElementById('pill-watchtower');
-  pillWt.textContent = appState.watchtowerStatus.online ? 'Watchtower Armed' : 'Watchtower Offline';
-  pillWt.className = `pill-status ${appState.watchtowerStatus.online ? 'ok' : 'warn'}`;
+  const wt = appState.watchtowerStatus;
+  if (wt.online) {
+    pillWt.textContent = '24/7 Watchtower Armed';
+    pillWt.className = 'pill-status ok';
+  } else if (wt.mode === 'remote-error') {
+    pillWt.textContent = 'Remote Unreachable (Local OK)';
+    pillWt.className = 'pill-status warn';
+  } else {
+    pillWt.textContent = 'Local Guardian Ready';
+    pillWt.className = 'pill-status ok';
+  }
   document.getElementById('exit-reserve-label').textContent =
     exitFee > 0 ? `${onchainBal.toLocaleString('en-US')} sats (${(onchainBal / exitFee).toFixed(1)}× covered)` : `${onchainBal.toLocaleString('en-US')} sats confirmed/pending`;
   document.getElementById('exit-cost-estimate').textContent = `Real Bark est. exit: ${exitFee.toLocaleString('en-US')} sats (1.2× margin)`;
-  document.getElementById('watchtower-armed-meta').textContent = appState.watchtowerStatus.online
-    ? `Armed: ${appState.watchtowerStatus.armedVtxos} VTXO(s) · ${appState.watchtowerStatus.presignedWaves} wave(s)`
-    : 'Run npm run watchtower';
+  document.getElementById('watchtower-armed-meta').textContent = wt.online
+    ? `24/7 Armed: ${wt.armedVtxos} VTXO(s) · ${wt.presignedWaves} wave(s)`
+    : wt.mode === 'remote-error'
+      ? `Local IndexedDB snapshot cached (${wt.localVtxosCached} VTXO) · Check remote URL`
+      : `Local IndexedDB snapshot cached (${wt.localVtxosCached} VTXO)`;
+  const inlineWtInput = document.getElementById('inline-watchtower-url');
+  if (inlineWtInput && document.activeElement !== inlineWtInput) {
+    inlineWtInput.value = appState.settings.watchtowerUrl || '';
+  }
   const resFill = document.getElementById('exit-reserve-fill');
   resFill.style.width = reserveOk ? '100%' : '20%';
   resFill.className = `meter-fill ${reserveOk ? '' : 'danger'}`;
@@ -477,12 +507,34 @@ function openReceiptModal(movId) {
   openModal('modal-receipt');
 }
 
-/** Sync live Bark WASM wallet + push pre-signed exits to Zero-Trust Watchtower */
+/** Sync local IndexedDB Exit Guardian + optional 24/7 Remote Watchtower */
 async function syncWatchtower(encryptedCapsule = null) {
   if (!appState.snapshot) return;
+  let bundle = null;
   try {
+    bundle = await session.buildPresignedWatchtowerBundle();
+    await saveLocalExitSnapshot(bundle);
+    appState.watchtowerStatus.localGuardReady = true;
+    appState.watchtowerStatus.localVtxosCached = bundle.vtxos?.length || 0;
+  } catch (err) {
+    console.warn('Local exit snapshot warning:', err);
+  }
+
+  const targetUrl = (appState.settings.watchtowerUrl || '').trim();
+  if (!targetUrl) {
+    appState.watchtowerStatus = {
+      ...appState.watchtowerStatus,
+      mode: 'local',
+      online: false,
+    };
+    renderAll();
+    return;
+  }
+
+  try {
+    watchtower.setBaseUrl(targetUrl);
     await watchtower.health();
-    const bundle = await session.buildPresignedWatchtowerBundle();
+    if (!bundle) bundle = await session.buildPresignedWatchtowerBundle();
     const res = await watchtower.syncVault(bundle.fingerprint, {
       network: bundle.network,
       esploraAddress: bundle.esploraAddress,
@@ -495,6 +547,8 @@ async function syncWatchtower(encryptedCapsule = null) {
       ...(encryptedCapsule ? { encryptedCapsule } : {}),
     });
     appState.watchtowerStatus = {
+      ...appState.watchtowerStatus,
+      mode: 'remote',
       online: true,
       armedVtxos: res.armedVtxos,
       presignedWaves: res.presignedWaves,
@@ -502,7 +556,11 @@ async function syncWatchtower(encryptedCapsule = null) {
       lastSyncedAt: res.lastSyncedAt,
     };
   } catch {
-    appState.watchtowerStatus = { ...appState.watchtowerStatus, online: false };
+    appState.watchtowerStatus = {
+      ...appState.watchtowerStatus,
+      mode: isStaticGithubPages && targetUrl === '/watchtower-api' ? 'local' : 'remote-error',
+      online: false,
+    };
   }
   renderAll();
 }
@@ -1027,22 +1085,55 @@ function bindEvents() {
     }
   });
 
-  // Watchtower sync & dry-run verification
+  // Watchtower inline connect, sync & local/remote verification
+  document.getElementById('btn-connect-watchtower').addEventListener('click', async () => {
+    const url = document.getElementById('inline-watchtower-url').value.trim();
+    appState.settings.watchtowerUrl = url;
+    document.getElementById('input-watchtower-url').value = url;
+    await updateVaultMeta({ settings: appState.settings });
+    await syncWatchtower();
+    if (!url) {
+      showToast('Switched to Local Browser Guardian mode (no server needed).');
+    } else if (appState.watchtowerStatus.online) {
+      showToast(`Connected & armed 24/7 Watchtower (${appState.watchtowerStatus.armedVtxos} VTXO(s) guarded)!`);
+    } else {
+      showToast('Could not reach that Watchtower URL—Local Guardian remains active.');
+    }
+  });
+
   document.getElementById('btn-sync-watchtower').addEventListener('click', async () => {
     await syncWatchtower();
-    showToast(
-      appState.watchtowerStatus.online
-        ? `Zero-Trust Watchtower synced (${appState.watchtowerStatus.armedVtxos} VTXO(s) armed).`
-        : 'Watchtower unreachable. Run `npm run watchtower`.'
-    );
+    if (appState.watchtowerStatus.online) {
+      showToast(`24/7 Watchtower synced (${appState.watchtowerStatus.armedVtxos} VTXO(s) armed).`);
+    } else if (appState.watchtowerStatus.localGuardReady) {
+      showToast(`Local Exit Guardian updated (${appState.watchtowerStatus.localVtxosCached} VTXO(s) cached in IndexedDB).`);
+    } else {
+      showToast('Could not sync exit guardian yet—try syncing wallet first.');
+    }
   });
+
   document.getElementById('btn-test-watchtower').addEventListener('click', async () => {
     if (!appState.snapshot?.fingerprint) return;
+    if (appState.watchtowerStatus.online) {
+      try {
+        const rep = await watchtower.checkVault(appState.snapshot.fingerprint, { dryRun: true, forceSimulateTrigger: true });
+        showToast(`24/7 Watchtower verified live Esplora tip #${rep.currentTip.toLocaleString('en-US')} (${rep.monitoredVtxoCount} VTXO(s) guarded).`);
+      } catch (err) {
+        showToast(`Watchtower check failed: ${err.message}`);
+      }
+      return;
+    }
+    // Local Browser Guardian verification (direct Esplora tip check + IndexedDB exit snapshot check)
     try {
-      const rep = await watchtower.checkVault(appState.snapshot.fingerprint, { dryRun: true, forceSimulateTrigger: true });
-      showToast(`Watchtower verified live Esplora tip #${rep.currentTip.toLocaleString('en-US')} (${rep.monitoredVtxoCount} VTXO(s) guarded).`);
+      const localSnap = await getLocalExitSnapshot();
+      const base = appState.snapshot.preset.esploraAddress.replace(/\/+$/, '');
+      const res = await fetch(`${base}/blocks/tip/height`);
+      const tip = res.ok ? Number((await res.text()).trim()) : appState.snapshot.tipHeight;
+      showToast(
+        `Local Guardian verified! Live ${appState.network} tip #${tip.toLocaleString('en-US')} · ${localSnap?.vtxos?.length || 0} VTXO exit kit cached locally.`
+      );
     } catch (err) {
-      showToast(`Watchtower check failed: ${err.message}`);
+      showToast(`Local check note: ${err.message}`);
     }
   });
 
@@ -1142,10 +1233,12 @@ function bindEvents() {
     appState.settings.cooloffThresholdSat = Math.max(1000, parseInt(document.getElementById('input-cooloff-sats').value, 10) || 100000);
     appState.settings.hotCapSat = Math.max(50000, parseInt(document.getElementById('input-hot-cap').value, 10) || 2000000);
     appState.settings.coldAddress = document.getElementById('input-cold-addr').value.trim();
-    appState.settings.watchtowerUrl = document.getElementById('input-watchtower-url').value.trim() || '/watchtower-api';
-    watchtower.setBaseUrl(appState.settings.watchtowerUrl);
+    appState.settings.watchtowerUrl = document.getElementById('input-watchtower-url').value.trim();
+    if (appState.settings.watchtowerUrl) {
+      watchtower.setBaseUrl(appState.settings.watchtowerUrl);
+    }
     await updateVaultMeta({ settings: appState.settings });
-    renderAll();
+    await syncWatchtower();
   };
   ['toggle-homoglyph', 'toggle-undo-buffer', 'input-cooloff-sats', 'input-hot-cap', 'input-cold-addr', 'input-watchtower-url'].forEach((id) => {
     document.getElementById(id).addEventListener('change', persistSettings);

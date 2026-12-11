@@ -295,15 +295,15 @@
             </div>
           </div>
 
-          <!-- 2. Zero-Trust Pre-Signed Exit Watchtower -->
+          <!-- 2. Emergency Exit Guardian & Optional 24/7 Watchtower -->
           <div class="card card-compact protection-card">
             <div>
               <div class="protection-top">
                 <div>
-                  <h3 class="protection-title">2. Zero-Trust Exit Watchtower</h3>
-                  <p class="protection-desc">Uploads only pre-signed P2A CPFP exit packages (zero private keys). Auto-broadcasts to Bitcoin L1 if you go offline past expiry.</p>
+                  <h3 class="protection-title">2. Pre-Signed Exit &amp; Watchtower</h3>
+                  <p class="protection-desc">Caches pre-signed P2A CPFP exit packages locally in IndexedDB, with optional 24/7 remote Watchtower relay (zero private keys).</p>
                 </div>
-                <span class="pill-status ok" id="pill-watchtower">Checking...</span>
+                <span class="pill-status ok" id="pill-watchtower">Local Guardian</span>
               </div>
               <div class="meter-block" style="margin-top:14px;">
                 <div class="meter-labels">
@@ -315,13 +315,17 @@
                 </div>
                 <div class="meter-labels" style="font-size:11.5px;">
                   <span id="exit-cost-estimate">Real Bark est. exit: 0 sats (1.2&times; margin)</span>
-                  <span id="watchtower-armed-meta">Watchtower: connecting...</span>
+                  <span id="watchtower-armed-meta">Local exit snapshot ready</span>
                 </div>
+              </div>
+              <div style="display:flex;gap:8px;margin-top:12px;">
+                <input class="input input-mono" id="inline-watchtower-url" type="text" placeholder="Optional 24/7 URL (e.g. https://...onrender.com)" style="padding:8px 11px;font-size:12px;" />
+                <button class="btn btn-secondary btn-sm" id="btn-connect-watchtower" type="button" style="flex-shrink:0;">Connect</button>
               </div>
             </div>
             <div class="button-group">
               <button class="btn btn-secondary btn-sm" id="btn-download-exit-kit" type="button">Download Pre-Signed Kit</button>
-              <button class="btn btn-ghost" id="btn-test-watchtower" type="button">Verify Watchtower Check</button>
+              <button class="btn btn-ghost" id="btn-test-watchtower" type="button">Verify Exit Guard</button>
             </div>
           </div>
 

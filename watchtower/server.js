@@ -22,9 +22,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_FILE = path.join(__dirname, 'watchtower-db.json');
-const PORT = Number(process.env.WATCHTOWER_PORT || 8787);
-const HOST = process.env.WATCHTOWER_HOST || '127.0.0.1';
+const DATA_DIR = process.env.WATCHTOWER_DATA_DIR || __dirname;
+const DATA_FILE = path.join(DATA_DIR, 'watchtower-db.json');
+const PORT = Number(process.env.PORT || process.env.WATCHTOWER_PORT || 8787);
+const HOST = process.env.WATCHTOWER_HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
 const CHECK_INTERVAL_MS = 60_000;
 
 function loadDb() {
