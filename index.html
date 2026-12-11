@@ -360,6 +360,17 @@
                 <input class="input input-mono" id="inline-watchtower-url" type="text" placeholder="Optional 24/7 URL (e.g. https://...onrender.com)" style="padding:8px 11px;" />
                 <button class="btn btn-secondary btn-sm" id="btn-connect-watchtower" type="button" style="flex-shrink:0;">Connect</button>
               </div>
+              <details class="wt-deploy-drawer">
+                <summary>Deploy your own 24/7 Watchtower in 60s</summary>
+                <div class="wt-deploy-body">
+                  <p>Host your own private exit relay (stores zero private keys—only pre-signed exits &amp; AES-256-GCM ciphertexts), then paste its HTTPS URL above:</p>
+                  <div class="wt-deploy-links">
+                    <a class="chip" href="https://render.com/deploy?repo=https://github.com/tnbassfishin/keel" target="_blank" rel="noopener noreferrer">Render (1-Click) &nearr;</a>
+                    <a class="chip" href="https://railway.com/new/github?repo=https://github.com/tnbassfishin/keel" target="_blank" rel="noopener noreferrer">Railway (1-Click) &nearr;</a>
+                    <a class="chip" href="https://github.com/tnbassfishin/keel#1-click-247-watchtower-deployment" target="_blank" rel="noopener noreferrer">Fly.io &middot; Umbrel &middot; Docker &nearr;</a>
+                  </div>
+                </div>
+              </details>
             </div>
             <div class="button-group">
               <button class="btn btn-secondary btn-sm" id="btn-download-exit-kit" type="button">Download Pre-Signed Kit</button>

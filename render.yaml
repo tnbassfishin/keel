@@ -9,5 +9,14 @@ services:
     envVars:
       - key: WATCHTOWER_HOST
         value: 0.0.0.0
+      - key: WATCHTOWER_DATA_DIR
+        value: /tmp/keel-watchtower
+      - key: WATCHTOWER_CORS_ORIGINS
+        value: https://tnbassfishin.github.io
       - key: TRUST_PROXY
         value: "1"
+    # Optional: Upgrade to Starter plan and uncomment below for persistent vault storage across restarts
+    # disk:
+    #   name: watchtower-data
+    #   mountPath: /data
+    #   sizeGB: 1

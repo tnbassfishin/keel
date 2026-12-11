@@ -299,7 +299,7 @@ function formatPriceFeedSummary() {
 }
 
 async function registerOfflinePwa() {
-  const APP_VERSION_LABEL = 'v1.2.2';
+  const APP_VERSION_LABEL = 'v1.2.3';
   const updateStatus = (text) => {
     appState.pwaStatus = text;
     const el = document.getElementById('settings-pwa-status');

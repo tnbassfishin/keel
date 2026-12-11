@@ -1,0 +1,38 @@
+# Standalone Keel Zero-Trust Exit Watchtower (Umbrel / Start9 / Raspberry Pi / Home Server)
+# Stores ZERO private keys — only pre-signed exit packages & AES-256-GCM ciphertexts.
+#
+# Quick start:
+#   docker compose -f deploy/watchtower-compose.yml up -d --build
+#
+# Expose over HTTPS with Caddy, Nginx, or Tailscale Serve (zero Cloudflare needed):
+#   tailscale serve --bg http://127.0.0.1:8787
+
+services:
+  keel-watchtower:
+    build:
+      context: ..
+      dockerfile: Dockerfile.watchtower
+    container_name: keel-watchtower
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      - WATCHTOWER_HOST=0.0.0.0
+      - WATCHTOWER_PORT=8787
+      - WATCHTOWER_DATA_DIR=/data
+      - WATCHTOWER_CORS_ORIGINS=https://tnbassfishin.github.io
+      - TRUST_PROXY=1
+      # Optional: lock registration to your own vaults only
+      # - WATCHTOWER_REGISTRATION_KEY=replace-with-random-secret
+    volumes:
+      - keel_watchtower_data:/data
+    tmpfs:
+      - /tmp
+
+volumes:
+  keel_watchtower_data:

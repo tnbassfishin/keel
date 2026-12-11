@@ -2430,6 +2430,71 @@ html[data-vault-hint="unlock"] #gate-unlock-panel {
   }
 }
 
+/* 1-Click Watchtower Deploy Drawer */
+.wt-deploy-drawer {
+  margin-top: 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  padding: 8px 10px;
+}
+
+.wt-deploy-drawer summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wt-deploy-drawer summary::-webkit-details-marker {
+  display: none;
+}
+
+.wt-deploy-drawer summary::after {
+  content: '+';
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.wt-deploy-drawer[open] summary::after {
+  content: '−';
+}
+
+.wt-deploy-drawer[open] summary {
+  color: var(--ink-primary);
+}
+
+.wt-deploy-body {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.wt-deploy-body p {
+  margin: 0 0 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.wt-deploy-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wt-deploy-links a.chip {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+}
+
 /* Reduced Motion Respect */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

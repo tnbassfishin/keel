@@ -44,19 +44,26 @@ Run both the hardened Keel PWA (`:8080`, Nginx with explicit `connect-src` CSP) 
 docker compose up --build -d
 ```
 
-## Optional 24/7 Watchtower Deployment
+## 1-Click 24/7 Watchtower Deployment
 
-On GitHub Pages, Keel automatically runs in **Local Guardian** mode with zero server needed. To add 24/7 offline Watchtower monitoring & alerts:
+On GitHub Pages, Keel automatically runs in **Local Guardian** mode with zero server needed. To add 24/7 offline VTXO monitoring, automated multi-wave unilateral exits, and phone push alerts (`ntfy.sh`, Discord, Slack, or custom HTTPS webhooks)—with **zero private keys** on the server and **zero Cloudflare**—deploy your own private Watchtower in 60 seconds:
 
-- **Render (Free Tier):** Connect this repo as a Blueprint (`render.yaml` included), then paste your `https://*.onrender.com` URL into **Safety Shield → Pre-Signed Exit & Watchtower → Connect**.
-- **Fly.io:** Run `fly launch --copy-config` (`fly.toml` included with persistent `/data` volume).
-- **Home Server / VPS:** Run `docker compose up --build -d`.
+| Host | Effort | How to Deploy |
+|---|---|---|
+| **Render** | 1-Click Blueprint | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/tnbassfishin/keel) — uses [`render.yaml`](./render.yaml) (`WATCHTOWER_CORS_ORIGINS=https://tnbassfishin.github.io`, `/health` check). |
+| **Railway** | 1-Click GitHub | [Deploy on Railway &nearr;](https://railway.com/new/github?repo=https://github.com/tnbassfishin/keel) — auto-detects [`railway.json`](./railway.json) &amp; [`Dockerfile.watchtower`](./Dockerfile.watchtower). Add a volume mounted at `/data` for persistent vault storage. |
+| **Fly.io** | 2 Commands | `fly launch --copy-config` then `fly deploy` — uses [`fly.toml`](./fly.toml) with persistent `/data` volume and `auto_stop_machines = "off"` so the 60s exit watcher never sleeps. |
+| **Umbrel / Start9 / Home Server** | 1 Command | `docker compose -f deploy/watchtower-compose.yml up -d --build` (uses [`deploy/watchtower-compose.yml`](./deploy/watchtower-compose.yml), read-only rootfs, non-root `node` user, `cap_drop: ALL`). Expose over HTTPS via Caddy, Nginx, or `tailscale serve --bg http://127.0.0.1:8787`. |
+
+Once live, paste your Watchtower's `https://...` URL into **Safety Shield &rarr; 02 Pre-Signed Exit &amp; Watchtower &rarr; Connect**, then add an `ntfy.sh` or webhook URL in **Settings &rarr; Security &amp; Alerts &rarr; Send Test Alert**.
+
+> **Optional private lock:** Set `WATCHTOWER_REGISTRATION_KEY=<random-secret>` on your Watchtower so only your own vaults can register. If you self-host the Keel frontend on a custom domain, add your origin to `WATCHTOWER_CORS_ORIGINS` (comma-separated).
 
 ## Local Development & Automated Testing
 
 ```bash
 npm ci --ignore-scripts
-npm test             # 39 security, crypto, Watchtower, Passkey PRF & BIP-321 unit tests
+npm test             # 45 security, crypto, Watchtower, Passkey PRF & BIP-321 unit tests
 npm run build        # Verifies WASM SHA-256 checksum & builds production bundle (Vite 8)
 npm run test:e2e     # 6 headless Chromium E2E tests (PWA SW, camera QR, mobile viewport, alerts, contacts, spoof shield)
 npm run watchtower   # Starts Watchtower on http://127.0.0.1:8787
