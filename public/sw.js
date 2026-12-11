@@ -5,8 +5,9 @@
  * - Strictly NEVER caches cross-origin requests, Watchtower API calls, or non-GET requests
  */
 
+const APP_VERSION = 'v1.2.1';
 const WASM_HASH_PREFIX = 'b0d70f9e2f81';
-const CACHE_NAME = `keel-shell-${WASM_HASH_PREFIX}`;
+const CACHE_NAME = `keel-shell-${APP_VERSION}-${WASM_HASH_PREFIX}`;
 
 const PRECACHE_REL_PATHS = [
   '',
@@ -71,10 +72,10 @@ self.addEventListener('fetch', (event) => {
   // Never cache local Watchtower API proxy or service worker script itself
   if (url.pathname.includes('/watchtower-api/') || url.pathname.endsWith('/sw.js')) return;
 
-  // Navigation requests: network-first, fallback to cached app shell when offline
+  // Navigation requests: network-first (bypassing browser 10-min HTTP cache), fallback to cached app shell when offline
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req)
+      fetch(new Request(req.url, { cache: 'no-cache' }))
         .then((res) => {
           if (res && res.ok) {
             const clone = res.clone();

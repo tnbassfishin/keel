@@ -298,6 +298,7 @@ function formatPriceFeedSummary() {
 }
 
 async function registerOfflinePwa() {
+  const APP_VERSION_LABEL = 'v1.2.1';
   const updateStatus = (text) => {
     appState.pwaStatus = text;
     const el = document.getElementById('settings-pwa-status');
@@ -305,25 +306,40 @@ async function registerOfflinePwa() {
   };
 
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
-    updateStatus('Unavailable in this browser');
+    updateStatus(`${APP_VERSION_LABEL} · Unavailable in this browser`);
     return;
   }
   try {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let reloadingForUpdate = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloadingForUpdate) return;
+      reloadingForUpdate = true;
+      location.reload();
+    });
+
     const base = import.meta.env.BASE_URL || './';
     const swUrl = `${base.endsWith('/') ? base : `${base}/`}sw.js`;
-    const reg = await navigator.serviceWorker.register(swUrl);
-    updateStatus(reg.active ? 'Offline shell & WASM cached' : 'Installing offline cache...');
+    const reg = await navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' });
+    reg.update().catch(() => {});
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        reg.update().catch(() => {});
+      }
+    });
+
+    updateStatus(reg.active ? `${APP_VERSION_LABEL} · Offline shell & WASM cached` : `${APP_VERSION_LABEL} · Installing offline cache...`);
     reg.addEventListener('updatefound', () => {
       const installing = reg.installing;
       if (!installing) return;
       installing.addEventListener('statechange', () => {
         if (installing.state === 'activated') {
-          updateStatus('Offline shell & WASM cached');
+          updateStatus(`${APP_VERSION_LABEL} · Offline shell & WASM cached`);
         }
       });
     });
   } catch {
-    updateStatus('Standard web mode');
+    updateStatus(`${APP_VERSION_LABEL} · Standard web mode`);
   }
 }
 
