@@ -19,6 +19,7 @@ import {
   decryptWithSessionKey,
   parseStrictSatoshis,
   isValidOnchainAddressForNetwork,
+  verifyBech32Address,
   formatAmount,
 } from '../src/zero-loss-engine.js';
 import {
@@ -28,7 +29,7 @@ import {
   isValidRawTxHex,
 } from '../watchtower/server.js';
 import { WatchtowerClient, validateWatchtowerBaseUrl } from '../src/watchtower-client.js';
-import { parseScannedPaymentPayload } from '../src/qr-scanner.js';
+import { parseScannedPaymentPayload, decodeQrFromImageFile } from '../src/qr-scanner.js';
 import { fetchLiveBtcUsdRate, isValidBtcUsdRate } from '../src/price-feed.js';
 
 const VALID_TX_HEX_WAVE0 = '02000000' + 'ab'.repeat(80);
@@ -679,5 +680,130 @@ describe('Second-Pass Security Audit Regressions (R2-01..R2-08)', () => {
     assert.ok(vaultSrc.includes('Vault silent v2 upgrade deferred'));
   });
 });
+
+describe('Third-Pass Security Audit Regressions (R3-01..R3-06)', () => {
+  it('verifies BIP-173 Bech32 and BIP-350 Bech32m checksums and catches 1-char typos (R3-06)', () => {
+    // Official BIP-173 SegWit v0 & BIP-350 Taproot v1 test vectors
+    const mainnetSegwit = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+    const mainnetTaproot = 'bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr';
+    const signetSegwit = 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx';
+    const signetTaproot = 'tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c';
+
+    assert.equal(isValidOnchainAddressForNetwork(mainnetSegwit, 'Bitcoin'), true);
+    assert.equal(isValidOnchainAddressForNetwork(mainnetTaproot, 'Bitcoin'), true);
+    assert.equal(isValidOnchainAddressForNetwork(signetSegwit, 'Signet'), true);
+    assert.equal(isValidOnchainAddressForNetwork(signetTaproot, 'Signet'), true);
+
+    // 1-character typo in Taproot / SegWit checksum must be rejected
+    const typoTaproot = mainnetTaproot.slice(0, -1) + 'q';
+    const typoSignet = signetTaproot.slice(0, -1) + 'p';
+    assert.equal(isValidOnchainAddressForNetwork(typoTaproot, 'Bitcoin'), false);
+    assert.equal(isValidOnchainAddressForNetwork(typoSignet, 'Signet'), false);
+
+    // Mixed case rejected per BIP-173
+    assert.equal(verifyBech32Address('Bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4', 'bc'), false);
+  });
+
+  it('rejects malformed triggerLeadBlocks and encryptedCapsule and serializes concurrent check/sync (R3-02, R3-03)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keel-wt-r3-'));
+    const slowEsplora = async (url) => {
+      if (String(url).endsWith('/blocks/tip/height')) {
+        await new Promise((r) => setTimeout(r, 120));
+        return new Response('250000', { status: 200 });
+      }
+      return new Response('ok', { status: 200 });
+    };
+    const srv = createWatchtowerServer({
+      dataDir: dir,
+      enableBackgroundLoop: false,
+      esploraFetchImpl: slowEsplora,
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      const token = generateWatchtowerSecret();
+      const vaultId = await deriveVaultIdFromSecret(token);
+      const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+      // R3-03: Reject NaN / out-of-range triggerLeadBlocks & invalid encryptedCapsule
+      const badLead = await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ triggerLeadBlocks: 'not-a-number' }),
+      });
+      assert.equal(badLead.status, 400);
+
+      const lowLead = await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ triggerLeadBlocks: 2 }),
+      });
+      assert.equal(lowLead.status, 400);
+
+      const badCap = await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ encryptedCapsule: { format: 'unknown-v9', ciphertext: 'abc' } }),
+      });
+      assert.equal(badCap.status, 400);
+
+      // Seed initial vault with 1 VTXO
+      const initSync = await fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          triggerLeadBlocks: 144,
+          vtxos: [{ id: 'vtxo_old', amountSats: 10000, expiryHeight: 300000 }],
+        }),
+      });
+      assert.equal(initSync.status, 200);
+
+      // R3-02: Fire slow checkVault + concurrent POST /sync with 2 VTXOs — checkVault must NOT clobber the new sync!
+      const checkPromise = fetch(`${url}/api/v1/vaults/${vaultId}/check`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ dryRun: true }),
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const syncPromise = fetch(`${url}/api/v1/vaults/${vaultId}/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          vtxos: [
+            { id: 'vtxo_old', amountSats: 10000, expiryHeight: 300000 },
+            { id: 'vtxo_new', amountSats: 50000, expiryHeight: 305000 },
+          ],
+        }),
+      });
+
+      const [checkRes, syncRes] = await Promise.all([checkPromise, syncPromise]);
+      assert.equal(checkRes.status, 200);
+      assert.equal(syncRes.status, 200);
+
+      // Final persisted state MUST retain both VTXOs (not clobbered back to 1)
+      const finalState = await (await fetch(`${url}/api/v1/vaults/${vaultId}`, { headers })).json();
+      assert.equal(finalState.armedVtxos, 2);
+    } finally {
+      await new Promise((r) => srv.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces client file size caps, stale-DB cleanup on wallet switch, and unified unlock backoff (R3-01, R3-04, R3-05)', async () => {
+    // R3-05: Oversized QR image rejected before decode
+    await assert.rejects(() => decodeQrFromImageFile({ size: 20 * 1024 * 1024 }), /15 MB limit/);
+
+    const appSrc = fs.readFileSync(path.resolve('src/app.js'), 'utf8');
+    // R3-01: clearBarkWasmDatabases called on create & restore
+    const clearMatches = appSrc.match(/await clearBarkWasmDatabases\(\)/g) || [];
+    assert.ok(clearMatches.length >= 2, 'clearBarkWasmDatabases must run on both create and restore');
+    // R3-04: unlockWithBackoff shared across gate, seed checkup, and capsule export
+    const backoffMatches = appSrc.match(/await unlockWithBackoff\(/g) || [];
+    assert.ok(backoffMatches.length >= 3, 'unlockWithBackoff must guard unlock, seed checkup, and capsule export');
+    // R3-05: 5 MB cap on capsule restore file
+    assert.ok(appSrc.includes('MAX_CAPSULE_FILE_BYTES'));
+  });
+});
+
 
 

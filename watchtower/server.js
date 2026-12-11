@@ -185,6 +185,43 @@ export function createWatchtowerServer({
       : new Set(corsOrigins.split(',').map((s) => s.trim()).filter(Boolean));
 
   const rateBuckets = new Map();
+  const vaultLocks = new Map();
+
+  /** Per-vault serialization queue preventing concurrent checkVault/sync clobbering (R3-02) */
+  function withVaultLock(vaultId, fn) {
+    const prev = vaultLocks.get(vaultId) || Promise.resolve();
+    const run = prev.then(fn, fn);
+    const cleanup = run.finally(() => {
+      if (vaultLocks.get(vaultId) === cleanup) vaultLocks.delete(vaultId);
+    });
+    vaultLocks.set(vaultId, cleanup);
+    return run;
+  }
+
+  function validateLeadBlocks(raw, fallback = 144) {
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    if (typeof raw === 'boolean') throw new Error('Invalid triggerLeadBlocks (must be integer 6..2016).');
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n) || n < 6 || n > 2016) {
+      throw new Error('Invalid triggerLeadBlocks (must be integer 6..2016).');
+    }
+    return n;
+  }
+
+  function validateEncryptedCapsule(cap) {
+    if (cap === undefined || cap === null) return null;
+    if (typeof cap !== 'object' || Array.isArray(cap)) {
+      throw new Error('Invalid encryptedCapsule payload.');
+    }
+    const allowedFormats = ['keel-vault-v2', 'bark-zero-loss-capsule-v1'];
+    if (!allowedFormats.includes(cap.format)) {
+      throw new Error('Unsupported encryptedCapsule format.');
+    }
+    if (typeof cap.ciphertext !== 'string' || cap.ciphertext.length < 4) {
+      throw new Error('Invalid encryptedCapsule ciphertext.');
+    }
+    return cap;
+  }
 
   function vaultFilePath(vaultId) {
     return path.join(vaultsDir, `${vaultId}.json`);
@@ -425,81 +462,83 @@ export function createWatchtowerServer({
     return results;
   }
 
-  /** Multi-wave emergency exit progression (F-06) */
-  async function checkVault(vaultId, { dryRun = false, forceSimulateTrigger = false } = {}) {
-    const vault = readVault(vaultId);
-    if (!vault) {
-      const err = new Error('Vault not found');
-      err.statusCode = 404;
-      throw err;
-    }
+  /** Multi-wave emergency exit progression serialized per vaultId (F-06, R3-02) */
+  function checkVault(vaultId, { dryRun = false, forceSimulateTrigger = false } = {}) {
+    return withVaultLock(vaultId, async () => {
+      const vault = readVault(vaultId);
+      if (!vault) {
+        const err = new Error('Vault not found');
+        err.statusCode = 404;
+        throw err;
+      }
 
-    let currentTip = vault.lastKnownTip || 0;
-    let tipSource = 'cached';
-    try {
-      currentTip = await fetchChainTip(vault.esploraAddress);
-      vault.lastKnownTip = currentTip;
-      tipSource = 'esplora-live';
-    } catch {
-      // keep cached tip
-    }
+      let currentTip = vault.lastKnownTip || 0;
+      let tipSource = 'cached';
+      try {
+        currentTip = await fetchChainTip(vault.esploraAddress);
+        vault.lastKnownTip = currentTip;
+        tipSource = 'esplora-live';
+      } catch {
+        // keep cached tip
+      }
 
-    const leadBlocks = Number(vault.triggerLeadBlocks || 144);
-    const vtxos = vault.vtxos || [];
-    const urgent = vtxos.filter((v) => {
-      if (forceSimulateTrigger) return true;
-      return currentTip > 0 && v.expiryHeight - currentTip <= leadBlocks;
-    });
+      const leadBlocks = Number(vault.triggerLeadBlocks || 144);
+      const vtxos = vault.vtxos || [];
+      const urgent = vtxos.filter((v) => {
+        if (forceSimulateTrigger) return true;
+        return currentTip > 0 && v.expiryHeight - currentTip <= leadBlocks;
+      });
 
-    vault.lastCheckedAt = new Date().toISOString();
+      vault.lastCheckedAt = new Date().toISOString();
 
-    let broadcastReport = null;
-    if (urgent.length > 0) {
-      const waves = vault.presignedExits?.waves || [];
-      let waveIdx = Number(vault.currentWaveIndex || 0);
+      let broadcastReport = null;
+      if (urgent.length > 0) {
+        const waves = vault.presignedExits?.waves || [];
+        let waveIdx = Number(vault.currentWaveIndex || 0);
 
-      if (dryRun || forceSimulateTrigger) {
-        broadcastReport = {
-          mode: 'dry-run-verified',
-          urgentVtxoCount: urgent.length,
-          currentWaveIndex: waveIdx,
-          wavesReady: waves.length,
-          remainingTxCount: vault.remainingExits?.transactions?.length || 0,
-          message: 'Pre-signed multi-wave exit package verified and ready for Esplora broadcast.',
-        };
-      } else {
-        // Advance past any already-confirmed waves (F-06)
-        while (waveIdx < waves.length && (await isWaveConfirmed(vault.esploraAddress, waves[waveIdx]))) {
-          waveIdx += 1;
-        }
-        vault.currentWaveIndex = waveIdx;
-
-        if (waves.length > 0 && waveIdx >= waves.length) {
-          broadcastReport = { mode: 'all-waves-confirmed', currentWaveIndex: waveIdx, totalWaves: waves.length };
+        if (dryRun || forceSimulateTrigger) {
+          broadcastReport = {
+            mode: 'dry-run-verified',
+            urgentVtxoCount: urgent.length,
+            currentWaveIndex: waveIdx,
+            wavesReady: waves.length,
+            remainingTxCount: vault.remainingExits?.transactions?.length || 0,
+            message: 'Pre-signed multi-wave exit package verified and ready for Esplora broadcast.',
+          };
         } else {
-          const activeWave = waves[waveIdx] || null;
-          const fallbackTxs = vault.remainingExits?.transactions || [];
-          const outcomes = await broadcastWaveWithDedup(vault, activeWave, fallbackTxs);
-          broadcastReport = { mode: 'live-broadcast', currentWaveIndex: waveIdx, totalWaves: waves.length, outcomes };
-          vault.lastEmergencyBroadcastAt = new Date().toISOString();
+          // Advance past any already-confirmed waves (F-06)
+          while (waveIdx < waves.length && (await isWaveConfirmed(vault.esploraAddress, waves[waveIdx]))) {
+            waveIdx += 1;
+          }
+          vault.currentWaveIndex = waveIdx;
+
+          if (waves.length > 0 && waveIdx >= waves.length) {
+            broadcastReport = { mode: 'all-waves-confirmed', currentWaveIndex: waveIdx, totalWaves: waves.length };
+          } else {
+            const activeWave = waves[waveIdx] || null;
+            const fallbackTxs = vault.remainingExits?.transactions || [];
+            const outcomes = await broadcastWaveWithDedup(vault, activeWave, fallbackTxs);
+            broadcastReport = { mode: 'live-broadcast', currentWaveIndex: waveIdx, totalWaves: waves.length, outcomes };
+            vault.lastEmergencyBroadcastAt = new Date().toISOString();
+          }
         }
       }
-    }
 
-    writeVaultAtomic(vaultId, vault);
-    return {
-      vaultId,
-      network: vault.network,
-      currentTip,
-      tipSource,
-      triggerLeadBlocks: leadBlocks,
-      monitoredVtxoCount: vtxos.length,
-      urgentVtxos: urgent,
-      currentWaveIndex: Number(vault.currentWaveIndex || 0),
-      hasEncryptedCapsule: Boolean(vault.encryptedCapsule),
-      broadcastReport,
-      lastCheckedAt: vault.lastCheckedAt,
-    };
+      writeVaultAtomic(vaultId, vault);
+      return {
+        vaultId,
+        network: vault.network,
+        currentTip,
+        tipSource,
+        triggerLeadBlocks: leadBlocks,
+        monitoredVtxoCount: vtxos.length,
+        urgentVtxos: urgent,
+        currentWaveIndex: Number(vault.currentWaveIndex || 0),
+        hasEncryptedCapsule: Boolean(vault.encryptedCapsule),
+        broadcastReport,
+        lastCheckedAt: vault.lastCheckedAt,
+      };
+    });
   }
 
   const server = http.createServer(async (req, res) => {
@@ -534,23 +573,6 @@ export function createWatchtowerServer({
           return sendJson(req, res, 401, { error: 'Authorization Bearer token (>= 32 chars) is required.' });
         }
 
-        const existing = readVault(vaultId);
-        if (existing) {
-          if (!verifyBearerHash(bearer, existing.authTokenHash)) {
-            return sendJson(req, res, 403, { error: 'Unauthorized vault bearer token.' });
-          }
-        } else {
-          if (registrationKey) {
-            const providedKey = String(req.headers['x-registration-key'] || '');
-            if (!providedKey || !verifyBearerHash(providedKey, hashToken(registrationKey).toString('hex'))) {
-              return sendJson(req, res, 403, { error: 'Invalid or missing Watchtower registration key.' });
-            }
-          }
-          if (listVaultIds().length >= maxVaults) {
-            return sendJson(req, res, 507, { error: 'Watchtower vault capacity reached.' });
-          }
-        }
-
         const body = await readBody(req);
         if (containsForbiddenSecrets(body)) {
           return sendJson(req, res, 400, {
@@ -558,49 +580,79 @@ export function createWatchtowerServer({
           });
         }
 
-        let safeEsplora;
-        let validatedVtxos;
-        try {
-          safeEsplora = normalizeEsploraUrl(
-            body.esploraAddress || existing?.esploraAddress || DEFAULT_ALLOWED_ESPLORA[0],
-            extraAllowedEsplora
-          );
-          validatedVtxos = body.vtxos !== undefined ? validateVtxos(body.vtxos) : existing?.vtxos || [];
-          validateExitPackages(body.presignedExits, body.remainingExits);
-        } catch (err) {
-          return sendJson(req, res, 400, { error: err.message });
-        }
+        const syncOutcome = await withVaultLock(vaultId, async () => {
+          const existing = readVault(vaultId);
+          if (existing) {
+            if (!verifyBearerHash(bearer, existing.authTokenHash)) {
+              return { status: 403, payload: { error: 'Unauthorized vault bearer token.' } };
+            }
+          } else {
+            if (registrationKey) {
+              const providedKey = String(req.headers['x-registration-key'] || '');
+              if (!providedKey || !verifyBearerHash(providedKey, hashToken(registrationKey).toString('hex'))) {
+                return { status: 403, payload: { error: 'Invalid or missing Watchtower registration key.' } };
+              }
+            }
+            if (listVaultIds().length >= maxVaults) {
+              return { status: 507, payload: { error: 'Watchtower vault capacity reached.' } };
+            }
+          }
 
-        const leadBlocks = Math.min(2016, Math.max(6, Number(body.triggerLeadBlocks || existing?.triggerLeadBlocks || 144)));
-        const nextVault = {
-          vaultId,
-          authTokenHash: existing ? existing.authTokenHash : hashToken(bearer).toString('hex'),
-          network: body.network === 'Bitcoin' ? 'Bitcoin' : 'Signet',
-          esploraAddress: safeEsplora,
-          mailboxId: typeof body.mailboxId === 'string' ? body.mailboxId.slice(0, 128) : existing?.mailboxId || '',
-          triggerLeadBlocks: leadBlocks,
-          vtxos: validatedVtxos,
-          remainingExits: body.remainingExits !== undefined ? body.remainingExits : existing?.remainingExits || { exits: [], transactions: [] },
-          presignedExits: body.presignedExits !== undefined ? body.presignedExits : existing?.presignedExits || null,
-          encryptedCapsule: body.encryptedCapsule !== undefined ? body.encryptedCapsule : existing?.encryptedCapsule || null,
-          currentWaveIndex: body.presignedExits !== undefined ? 0 : Number(existing?.currentWaveIndex || 0),
-          broadcastedTxids: existing?.broadcastedTxids || {},
-          lastSyncedAt: new Date().toISOString(),
-          lastKnownTip: Number.isSafeInteger(Number(body.tipHeight)) && Number(body.tipHeight) > 0
-            ? Number(body.tipHeight)
-            : existing?.lastKnownTip || 0,
-        };
-        writeVaultAtomic(vaultId, nextVault);
+          let safeEsplora;
+          let validatedVtxos;
+          let leadBlocks;
+          let validatedCapsule;
+          try {
+            safeEsplora = normalizeEsploraUrl(
+              body.esploraAddress || existing?.esploraAddress || DEFAULT_ALLOWED_ESPLORA[0],
+              extraAllowedEsplora
+            );
+            validatedVtxos = body.vtxos !== undefined ? validateVtxos(body.vtxos) : existing?.vtxos || [];
+            validateExitPackages(body.presignedExits, body.remainingExits);
+            leadBlocks = validateLeadBlocks(body.triggerLeadBlocks, existing?.triggerLeadBlocks || 144);
+            validatedCapsule =
+              body.encryptedCapsule !== undefined
+                ? validateEncryptedCapsule(body.encryptedCapsule)
+                : existing?.encryptedCapsule || null;
+          } catch (err) {
+            return { status: 400, payload: { error: err.message } };
+          }
 
-        return sendJson(req, res, 200, {
-          ok: true,
-          vaultId,
-          armedVtxos: nextVault.vtxos.length,
-          presignedWaves: nextVault.presignedExits?.waves?.length || 0,
-          remainingTxCount: nextVault.remainingExits?.transactions?.length || 0,
-          hasEncryptedCapsule: Boolean(nextVault.encryptedCapsule),
-          lastSyncedAt: nextVault.lastSyncedAt,
+          const nextVault = {
+            vaultId,
+            authTokenHash: existing ? existing.authTokenHash : hashToken(bearer).toString('hex'),
+            network: body.network === 'Bitcoin' ? 'Bitcoin' : 'Signet',
+            esploraAddress: safeEsplora,
+            mailboxId: typeof body.mailboxId === 'string' ? body.mailboxId.slice(0, 128) : existing?.mailboxId || '',
+            triggerLeadBlocks: leadBlocks,
+            vtxos: validatedVtxos,
+            remainingExits: body.remainingExits !== undefined ? body.remainingExits : existing?.remainingExits || { exits: [], transactions: [] },
+            presignedExits: body.presignedExits !== undefined ? body.presignedExits : existing?.presignedExits || null,
+            encryptedCapsule: validatedCapsule,
+            currentWaveIndex: body.presignedExits !== undefined ? 0 : Number(existing?.currentWaveIndex || 0),
+            broadcastedTxids: existing?.broadcastedTxids || {},
+            lastSyncedAt: new Date().toISOString(),
+            lastKnownTip: Number.isSafeInteger(Number(body.tipHeight)) && Number(body.tipHeight) > 0
+              ? Number(body.tipHeight)
+              : existing?.lastKnownTip || 0,
+          };
+          writeVaultAtomic(vaultId, nextVault);
+
+          return {
+            status: 200,
+            payload: {
+              ok: true,
+              vaultId,
+              armedVtxos: nextVault.vtxos.length,
+              presignedWaves: nextVault.presignedExits?.waves?.length || 0,
+              remainingTxCount: nextVault.remainingExits?.transactions?.length || 0,
+              hasEncryptedCapsule: Boolean(nextVault.encryptedCapsule),
+              lastSyncedAt: nextVault.lastSyncedAt,
+            },
+          };
         });
+
+        return sendJson(req, res, syncOutcome.status, syncOutcome.payload);
       }
 
       const checkMatch = pathname.match(/^\/api\/v1\/vaults\/([a-zA-Z0-9_-]{8,64})\/check$/);
@@ -670,14 +722,21 @@ export function createWatchtowerServer({
   });
 
   let intervalHandle = null;
+  let isSweepRunning = false;
   if (enableBackgroundLoop) {
     intervalHandle = setInterval(async () => {
-      for (const vaultId of listVaultIds()) {
-        try {
-          await checkVault(vaultId, { dryRun: false });
-        } catch (err) {
-          console.error(`[keel-watchtower] Periodic check error for ${vaultId}:`, err.message);
+      if (isSweepRunning) return;
+      isSweepRunning = true;
+      try {
+        for (const vaultId of listVaultIds()) {
+          try {
+            await checkVault(vaultId, { dryRun: false });
+          } catch (err) {
+            console.error(`[keel-watchtower] Periodic check error for ${vaultId}:`, err.message);
+          }
         }
+      } finally {
+        isSweepRunning = false;
       }
     }, checkIntervalMs);
     intervalHandle.unref();

@@ -173,12 +173,17 @@ export async function unlockEncryptedVault(passphrase) {
   };
 }
 
-/** Complete wipe: clears Keel vault, encrypted exit snapshots, and all Bark/BDK IndexedDB stores (F-10) */
-export async function clearEncryptedVault() {
-  await idbDelete(VAULT_RECORD_KEY);
+/** Clear Bark/BDK IndexedDB stores and cached local exit snapshots without removing primary_vault (R3-01) */
+export async function clearBarkWasmDatabases() {
   await idbDelete(LOCAL_EXIT_KEY);
   await idbDelete('local_exit_snapshot'); // clean up any legacy plaintext snapshot
   await Promise.all(BARK_INDEXED_DBS.map(deleteDatabase));
+}
+
+/** Complete wipe: clears Keel vault, encrypted exit snapshots, and all Bark/BDK IndexedDB stores (F-10) */
+export async function clearEncryptedVault() {
+  await idbDelete(VAULT_RECORD_KEY);
+  await clearBarkWasmDatabases();
 }
 
 /** Store pre-signed exit snapshot encrypted at rest with the non-extractable session AES key (F-02) */

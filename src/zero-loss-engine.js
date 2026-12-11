@@ -292,14 +292,85 @@ export function scanDestinationSafety(rawInput) {
   };
 }
 
-/** Validate an on-chain Bitcoin address matches the active network prefix (F-05) */
+const BECH32_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+const BECH32_GENERATORS = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+
+function bech32Polymod(values) {
+  let chk = 1;
+  for (const v of values) {
+    const top = chk >>> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ v;
+    for (let i = 0; i < 5; i++) {
+      if ((top >>> i) & 1) chk ^= BECH32_GENERATORS[i];
+    }
+  }
+  return chk >>> 0;
+}
+
+function bech32HrpExpand(hrp) {
+  const out = [];
+  for (let i = 0; i < hrp.length; i++) out.push(hrp.charCodeAt(i) >>> 5);
+  out.push(0);
+  for (let i = 0; i < hrp.length; i++) out.push(hrp.charCodeAt(i) & 31);
+  return out;
+}
+
+/** Verify BIP-173 (Bech32, v0) and BIP-350 (Bech32m, v1-v16) address checksum (R3-06) */
+export function verifyBech32Address(address, expectedHrp) {
+  const raw = String(address || '').trim();
+  if (raw.length < 14 || raw.length > 90) return false;
+  // BIP-173 forbids mixed case
+  const lower = raw.toLowerCase();
+  const upper = raw.toUpperCase();
+  if (raw !== lower && raw !== upper) return false;
+
+  const sep = lower.lastIndexOf('1');
+  if (sep < 1 || sep + 7 > lower.length) return false;
+  const hrp = lower.slice(0, sep);
+  if (hrp !== expectedHrp) return false;
+
+  const data = [];
+  for (let i = sep + 1; i < lower.length; i++) {
+    const idx = BECH32_CHARSET.indexOf(lower[i]);
+    if (idx === -1) return false;
+    data.push(idx);
+  }
+
+  const witVer = data[0];
+  if (witVer > 16) return false;
+  const expectedConst = witVer === 0 ? 1 : 0x2bc830a3;
+  if (bech32Polymod(bech32HrpExpand(hrp).concat(data)) !== expectedConst) return false;
+
+  // Convert 5-bit payload (excluding witness version and 6-char checksum) to 8-bit program length check
+  const payload = data.slice(1, -6);
+  let acc = 0;
+  let bits = 0;
+  const prog = [];
+  for (const val of payload) {
+    acc = (acc << 5) | val;
+    bits += 5;
+    while (bits >= 8) {
+      bits -= 8;
+      prog.push((acc >>> bits) & 0xff);
+    }
+  }
+  if (bits >= 5 || ((acc << (8 - bits)) & 0xff) !== 0) return false;
+  if (prog.length < 2 || prog.length > 40) return false;
+  if (witVer === 0 && prog.length !== 20 && prog.length !== 32) return false;
+  if (witVer === 1 && prog.length !== 32) return false;
+  return true;
+}
+
+/** Validate an on-chain Bitcoin address matches active network & valid Bech32/Bech32m checksum (F-05, R3-06) */
 export function isValidOnchainAddressForNetwork(address, network) {
   const addr = String(address || '').trim();
   if (!addr || !scanDestinationSafety(addr).safe) return false;
   if (network === 'Bitcoin') {
-    return /^(bc1[pq][a-z0-9]{25,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})$/.test(addr);
+    if (addr.toLowerCase().startsWith('bc1')) return verifyBech32Address(addr, 'bc');
+    return /^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/.test(addr);
   }
-  return /^(tb1[pq][a-z0-9]{25,87}|[mn2][a-km-zA-HJ-NP-Z1-9]{25,34})$/.test(addr);
+  if (addr.toLowerCase().startsWith('tb1')) return verifyBech32Address(addr, 'tb');
+  return /^[mn2][a-km-zA-HJ-NP-Z1-9]{25,34}$/.test(addr);
 }
 
 /** Format satoshis cleanly according to user display preference */

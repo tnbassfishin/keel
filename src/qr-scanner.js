@@ -71,11 +71,16 @@ export function parseScannedPaymentPayload(rawText) {
   };
 }
 
+const MAX_QR_IMAGE_BYTES = 15 * 1024 * 1024;
+
 /**
  * Decode a QR code from an ImageBitmap / HTMLImageElement via jsQR on an offscreen canvas.
  */
 export async function decodeQrFromImageFile(file) {
   if (!file) throw new Error('No image selected.');
+  if (typeof file.size === 'number' && file.size > MAX_QR_IMAGE_BYTES) {
+    throw new Error('QR image file exceeds 15 MB limit.');
+  }
   const bitmap = await createImageBitmap(file);
   try {
     const maxDim = 1200;

@@ -11,6 +11,7 @@ import {
   unlockEncryptedVault,
   updateVaultMeta,
   clearEncryptedVault,
+  clearBarkWasmDatabases,
   saveLocalExitSnapshot,
   getLocalExitSnapshot,
 } from './vault-storage.js';
@@ -42,6 +43,7 @@ const watchtower = new WatchtowerClient(defaultWatchtowerUrl || '/watchtower-api
 const AUTO_LOCK_IDLE_MS = 15 * 60 * 1000; // 15-minute idle vault auto-lock
 const PRICE_REFRESH_MS = 5 * 60 * 1000; // 5-minute background BTC/USD refresh
 const UNLOCK_BACKOFF_STEPS_MS = [500, 1500, 3000, 5000];
+const MAX_CAPSULE_FILE_BYTES = 5 * 1024 * 1024; // 5 MB max capsule JSON import (R3-05)
 
 const initialCachedRate = loadCachedBtcUsdRate();
 
@@ -93,12 +95,27 @@ let autoSyncTimer = null;
 let priceTimer = null;
 let idleLockTimer = null;
 let sendEvalSeq = 0; // monotonic sequence ID to eliminate async parse races (F-03)
-let unlockFailCount = 0; // progressive client-side passphrase backoff (R2-07)
+let unlockFailCount = 0; // progressive client-side passphrase backoff (R2-07, R3-04)
 let transientSeedWords = null; // only populated while Seed Checkup modal is open, wiped on close (F-02)
 const pendingUndoTimers = new Set();
 
 function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Shared passphrase unlock with progressive backoff across Gate, Seed Checkup, and Capsule Export (R3-04) */
+async function unlockWithBackoff(passphrase, onWaitMsg = null) {
+  try {
+    const unlocked = await unlockEncryptedVault(passphrase);
+    unlockFailCount = 0;
+    return unlocked;
+  } catch (err) {
+    unlockFailCount += 1;
+    const delayMs = UNLOCK_BACKOFF_STEPS_MS[Math.min(unlockFailCount - 1, UNLOCK_BACKOFF_STEPS_MS.length - 1)];
+    if (onWaitMsg) onWaitMsg(`${err.message} (wait ${(delayMs / 1000).toFixed(1)}s)`);
+    await sleepMs(delayMs);
+    throw err;
+  }
 }
 
 function cancelAllPendingUndoTimers() {
@@ -1090,7 +1107,7 @@ function bindEvents() {
     document.getElementById('gate-create-panel').style.display = 'flex';
   });
 
-  // Create New Real Wallet
+  // Create New Real Wallet (clears any prior Bark/BDK IndexedDB state — R3-01)
   document.getElementById('btn-create-vault').addEventListener('click', async () => {
     const network = document.getElementById('create-network').value;
     const passEl = document.getElementById('create-passphrase');
@@ -1106,6 +1123,9 @@ function bindEvents() {
     try {
       status.textContent = 'Generating real BIP-39 seed via Bark WebAssembly...';
       const mnemonic = await createRealMnemonic();
+      await session.close();
+      await clearBarkWasmDatabases();
+      appState.settings.cachedOnchainAddresses = {};
       const watchtowerSecret = await saveEncryptedVault({ mnemonic, network, passphrase: pass, settings: appState.settings });
       passEl.value = '';
       await openLiveSession({ mnemonic, watchtowerSecret, network });
@@ -1116,7 +1136,7 @@ function bindEvents() {
     }
   });
 
-  // Unlock Existing Encrypted Vault (with progressive backoff on failures — R2-07)
+  // Unlock Existing Encrypted Vault (shared progressive backoff — R2-07, R3-04)
   document.getElementById('btn-unlock-vault').addEventListener('click', async () => {
     const passEl = document.getElementById('unlock-passphrase');
     const pass = passEl.value;
@@ -1125,22 +1145,19 @@ function bindEvents() {
     btn.disabled = true;
     try {
       status.textContent = 'Decrypting IndexedDB vault...';
-      const unlocked = await unlockEncryptedVault(pass);
-      unlockFailCount = 0;
+      const unlocked = await unlockWithBackoff(pass, (msg) => {
+        status.textContent = msg;
+      });
       passEl.value = '';
       await openLiveSession(unlocked);
     } catch (err) {
-      unlockFailCount += 1;
-      const delayMs = UNLOCK_BACKOFF_STEPS_MS[Math.min(unlockFailCount - 1, UNLOCK_BACKOFF_STEPS_MS.length - 1)];
-      status.textContent = `${err.message} (wait ${(delayMs / 1000).toFixed(1)}s)`;
-      await sleepMs(delayMs);
       status.textContent = err.message;
     } finally {
       btn.disabled = false;
     }
   });
 
-  // Restore from 12-word phrase or .keelvault / .barkvault encrypted capsule
+  // Restore from 12-word phrase or .keelvault / .barkvault encrypted capsule (R3-01, R3-05)
   document.getElementById('btn-restore-vault').addEventListener('click', async () => {
     const network = document.getElementById('restore-network').value;
     const fileInput = document.getElementById('restore-capsule-file');
@@ -1161,8 +1178,12 @@ function bindEvents() {
       let restoredWtSecret = null;
 
       if (fileInput.files && fileInput.files[0]) {
+        const file = fileInput.files[0];
+        if (file.size > MAX_CAPSULE_FILE_BYTES) {
+          throw new Error('Capsule file exceeds maximum allowed size (5 MB).');
+        }
         status.textContent = 'Decrypting AES-256-GCM capsule...';
-        const raw = await fileInput.files[0].text();
+        const raw = await file.text();
         const decrypted = await decryptRecoveryCapsule(JSON.parse(raw), pass);
         mnemonic = Array.isArray(decrypted.mnemonic) ? decrypted.mnemonic.join(' ') : decrypted.mnemonic;
         if (decrypted.network) restoredNetwork = decrypted.network;
@@ -1177,6 +1198,9 @@ function bindEvents() {
       const valid = await isValidRealMnemonic(mnemonic);
       if (!valid) throw new Error('Invalid BIP-39 recovery phrase.');
 
+      await session.close();
+      await clearBarkWasmDatabases();
+      appState.settings.cachedOnchainAddresses = {};
       const watchtowerSecret = await saveEncryptedVault({
         mnemonic,
         network: restoredNetwork,
@@ -1570,15 +1594,12 @@ function bindEvents() {
     errEl.textContent = '';
     btn.disabled = true;
     try {
-      const unlocked = await unlockEncryptedVault(pass);
-      unlockFailCount = 0;
+      const unlocked = await unlockWithBackoff(pass, (msg) => {
+        errEl.textContent = msg;
+      });
       passEl.value = '';
       renderDecryptedSeed(unlocked.mnemonic.split(/\s+/).filter(Boolean));
     } catch (err) {
-      unlockFailCount += 1;
-      const delayMs = UNLOCK_BACKOFF_STEPS_MS[Math.min(unlockFailCount - 1, UNLOCK_BACKOFF_STEPS_MS.length - 1)];
-      errEl.textContent = `${err.message} (wait ${(delayMs / 1000).toFixed(1)}s)`;
-      await sleepMs(delayMs);
       errEl.textContent = err.message;
     } finally {
       btn.disabled = false;
@@ -1590,7 +1611,7 @@ function bindEvents() {
   });
   document.getElementById('btn-start-quiz').addEventListener('click', startSeedQuiz);
 
-  // Encrypted Capsule Modal (On-demand decrypt — F-02, 600k + AAD — F-04)
+  // Encrypted Capsule Modal (On-demand decrypt with shared backoff — F-02, F-04, R3-04)
   document.getElementById('btn-open-capsule').addEventListener('click', () => {
     document.getElementById('capsule-feedback').innerHTML = '';
     openModal('modal-capsule');
@@ -1598,11 +1619,15 @@ function bindEvents() {
   document.getElementById('btn-generate-capsule').addEventListener('click', async () => {
     const vaultPassEl = document.getElementById('capsule-vault-pass');
     const capPassEl = document.getElementById('capsule-passphrase');
+    const btn = document.getElementById('btn-generate-capsule');
     const vaultPass = vaultPassEl.value;
     const capPass = capPassEl.value || vaultPass;
     const fb = document.getElementById('capsule-feedback');
+    btn.disabled = true;
     try {
-      const unlocked = await unlockEncryptedVault(vaultPass);
+      const unlocked = await unlockWithBackoff(vaultPass, (msg) => {
+        fb.innerHTML = `<div class="callout warn"><strong>${escapeHtml(msg)}</strong></div>`;
+      });
       const bundle = await session.buildPresignedWatchtowerBundle();
       const payload = {
         mnemonic: unlocked.mnemonic,
@@ -1629,6 +1654,8 @@ function bindEvents() {
       showToast('Zero-Loss Recovery Capsule encrypted, verified, and downloaded!');
     } catch (err) {
       fb.innerHTML = `<div class="callout danger"><strong>${escapeHtml(err.message)}</strong></div>`;
+    } finally {
+      btn.disabled = false;
     }
   });
 
