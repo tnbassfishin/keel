@@ -561,7 +561,16 @@ function renderAll() {
       : appState.btcUsd.status === 'cached'
         ? `${fiatCode} · ${fiatMeta.symbol}${Math.round(fiatRate).toLocaleString('en-US')}/BTC cached`
         : `${fiatCode} est.`;
-  document.getElementById('hero-balance').textContent = formatAmount(combinedSats, appState.unit, fiatRate, fiatCode);
+  const heroBalEl = document.getElementById('hero-balance');
+  const formattedHero = formatAmount(combinedSats, appState.unit, fiatRate, fiatCode);
+  if (appState.unit === 'usd') {
+    heroBalEl.innerHTML = `<span class="hero-balance-num">${escapeHtml(formattedHero)}</span><span class="hero-balance-unit">${escapeHtml(fiatCode)}</span>`;
+  } else {
+    const parts = formattedHero.split(' ');
+    const numPart = parts[0] || formattedHero;
+    const unitPart = parts.slice(1).join(' ');
+    heroBalEl.innerHTML = `<span class="hero-balance-num">${escapeHtml(numPart)}</span>${unitPart ? `<span class="hero-balance-unit">${escapeHtml(unitPart)}</span>` : ''}`;
+  }
   document.getElementById('hero-fiat-equiv').textContent =
     appState.unit === 'usd'
       ? `${formatAmount(combinedSats, 'sats')} · ${rateSuffix}`
@@ -602,7 +611,18 @@ function renderAll() {
   const actEl = document.getElementById('activity-list');
   const movements = snap.movements || [];
   if (movements.length === 0) {
-    actEl.innerHTML = `<div style="padding:20px 4px;font-size:13.5px;color:var(--ink-secondary);">No payments yet. Click <strong>Receive</strong> to generate a real BIP-321 QR code or grab free Signet sats from Second's faucet.</div>`;
+    actEl.innerHTML = `
+      <div class="empty-ledger-state">
+        <div>
+          <div class="empty-ledger-title">Ledger Clear — 0 Movements</div>
+          <div class="empty-ledger-sub">Generate a unified BIP-321 QR code to receive Ark, Lightning, or Layer 1 sats.</div>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="btn-empty-receive" type="button" style="flex-shrink:0;">Receive Sats</button>
+      </div>
+    `;
+    document.getElementById('btn-empty-receive')?.addEventListener('click', () => {
+      document.getElementById('btn-open-receive')?.click();
+    });
   } else {
     actEl.innerHTML = movements
       .slice()

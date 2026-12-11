@@ -273,7 +273,8 @@ describe('Keel Headless Browser E2E Suite', () => {
     assert.match(await page.textContent('#contacts-list'), /Alice/);
     assert.match(await page.textContent('#send-contacts-bar'), /@ Alice/);
 
-    // 3. Reject non-HTTPS remote custom Ark server
+    // 3. Reject non-HTTPS remote custom Ark server (inside Advanced disclosure drawer)
+    await page.click('#custom-servers-drawer summary');
     await page.fill('#input-custom-ark', 'http://evil.example.com');
     await page.click('#btn-save-custom-servers');
     await page.waitForFunction(
