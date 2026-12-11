@@ -1055,10 +1055,19 @@ async function evaluateSendForm() {
   const btn = document.getElementById('btn-confirm-send');
   const btnLabel = document.getElementById('send-btn-label');
 
+  const sendAllBtn = document.getElementById('btn-send-all');
+  const spendableHint = document.getElementById('send-spendable-hint');
+  const currentSpendable = Number(appState.snapshot?.balanceSummary?.spendableSats || 0);
+  if (spendableHint) {
+    spendableHint.textContent = `Available: ${currentSpendable.toLocaleString('en-US')} sats`;
+  }
+
   appState.verifiedSendIntent = null;
   btn.disabled = true;
 
   if (!dest.trim()) {
+    amtInput.readOnly = false;
+    if (sendAllBtn) sendAllBtn.disabled = false;
     fb.innerHTML = '';
     document.getElementById('send-rail-label').textContent = 'Waiting for address';
     document.getElementById('send-fee-label').textContent = '—';
@@ -1090,6 +1099,7 @@ async function evaluateSendForm() {
       if (appState.scannedQrAmountSats && appState.scannedQrAmountSats !== parsed.amountSats) {
         amtInput.value = String(parsed.amountSats);
         amtInput.readOnly = true;
+        if (sendAllBtn) sendAllBtn.disabled = true;
         fb.innerHTML = `<div class="callout danger"><strong>Conflicting Payment Amounts Blocked</strong><span>QR query requested ${appState.scannedQrAmountSats.toLocaleString('en-US')} sats, but the embedded invoice specifies ${parsed.amountSats.toLocaleString('en-US')} sats. Verify directly with the recipient.</span></div>`;
         document.getElementById('send-rail-label').textContent = 'Conflict';
         document.getElementById('send-fee-label').textContent = '—';
@@ -1098,8 +1108,10 @@ async function evaluateSendForm() {
       }
       amtInput.value = String(parsed.amountSats);
       amtInput.readOnly = true;
+      if (sendAllBtn) sendAllBtn.disabled = true;
     } else {
       amtInput.readOnly = false;
+      if (sendAllBtn) sendAllBtn.disabled = false;
     }
 
     const rawAmtStr = amtInput.value.trim();
@@ -1483,6 +1495,61 @@ function bindEvents() {
   };
   document.getElementById('send-dest').addEventListener('input', invalidateAndDebounceSend);
   document.getElementById('send-amount').addEventListener('input', invalidateAndDebounceSend);
+
+  document.getElementById('btn-send-all')?.addEventListener('click', async () => {
+    const amtEl = document.getElementById('send-amount');
+    const dest = document.getElementById('send-dest').value.trim();
+    if (amtEl.readOnly) {
+      showToast('This invoice specifies a fixed amount.');
+      return;
+    }
+
+    const spendable = Number(appState.snapshot?.balanceSummary?.spendableSats || 0);
+    if (!Number.isFinite(spendable) || spendable <= 0) {
+      showToast('No spendable Ark sats available to send.');
+      return;
+    }
+
+    let estFee = 0;
+    if (dest && session.wallet) {
+      try {
+        const parsed = await session.parsePayment(dest);
+        const option =
+          parsed.defaultOption ||
+          parsed.options?.find((o) => !o.errors || o.errors.length === 0) ||
+          parsed.options?.[0];
+        if (option?.method) {
+          const fee1 = await session.estimateFee(option.method, spendable).catch(() => null);
+          estFee = Number(fee1?.feeSats || 0);
+          if (estFee > 0 && estFee < spendable) {
+            // Re-estimate at (spendable - estFee) so fee-rate tiers settle cleanly
+            const fee2 = await session.estimateFee(option.method, spendable - estFee).catch(() => null);
+            if (fee2 && Number.isFinite(fee2.feeSats)) {
+              estFee = Math.max(estFee, Number(fee2.feeSats));
+            }
+          }
+        }
+      } catch {
+        // Fallback to full spendable balance if destination isn't parsed yet
+      }
+    }
+
+    const maxSendable = Math.floor(spendable - estFee);
+    if (maxSendable <= 0) {
+      showToast(`Balance (${spendable.toLocaleString('en-US')} sats) is too low to cover the estimated fee.`);
+      return;
+    }
+
+    appState.verifiedSendIntent = null;
+    appState.scannedQrAmountSats = null;
+    amtEl.value = String(maxSendable);
+    showToast(
+      estFee > 0
+        ? `Filled max sendable: ${maxSendable.toLocaleString('en-US')} sats (est. ${estFee.toLocaleString('en-US')} sats fee)`
+        : `Filled max sendable: ${maxSendable.toLocaleString('en-US')} sats`
+    );
+    evaluateSendForm();
+  });
 
   // Camera & Image QR Scanner on Send
   const applyScannedQrText = (rawText) => {

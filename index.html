@@ -481,34 +481,34 @@
             <span class="pill-status ok" id="mode-pill">Live Signet WASM</span>
           </div>
 
-          <div style="display:flex;flex-direction:column;gap:10px;font-size:13px;">
-            <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-hairline);">
-              <span style="color:var(--ink-secondary);">Ark Server</span>
-              <span class="mono" id="settings-ark-server">&mdash;</span>
+          <div class="config-list">
+            <div class="config-row">
+              <span class="config-label">Ark Server</span>
+              <span class="mono config-value" id="settings-ark-server">&mdash;</span>
             </div>
-            <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-hairline);">
-              <span style="color:var(--ink-secondary);">Esplora Chain Source</span>
-              <span class="mono" id="settings-esplora">&mdash;</span>
+            <div class="config-row">
+              <span class="config-label">Esplora Chain Source</span>
+              <span class="mono config-value" id="settings-esplora">&mdash;</span>
             </div>
-            <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-hairline);">
-              <span style="color:var(--ink-secondary);">Primary Ark Address</span>
-              <span class="mono" id="settings-ark-addr" style="word-break:break-all;text-align:right;">&mdash;</span>
+            <div class="config-row">
+              <span class="config-label">Primary Ark Address</span>
+              <span class="mono config-value" id="settings-ark-addr">&mdash;</span>
             </div>
-            <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-hairline);">
-              <span style="color:var(--ink-secondary);">BDK L1 Exit Reserve Address</span>
-              <span class="mono" id="settings-l1-addr" style="word-break:break-all;text-align:right;">&mdash;</span>
+            <div class="config-row">
+              <span class="config-label">BDK L1 Exit Reserve Address</span>
+              <span class="mono config-value" id="settings-l1-addr">&mdash;</span>
             </div>
-            <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-hairline);">
-              <span style="color:var(--ink-secondary);">Mailbox Identifier</span>
-              <span class="mono" id="settings-mailbox" style="word-break:break-all;text-align:right;">&mdash;</span>
+            <div class="config-row">
+              <span class="config-label">Mailbox Identifier</span>
+              <span class="mono config-value" id="settings-mailbox">&mdash;</span>
             </div>
-            <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-hairline);">
-              <span style="color:var(--ink-secondary);">Live Price Feed</span>
-              <span class="mono" id="settings-price-feed" style="text-align:right;">&mdash;</span>
+            <div class="config-row">
+              <span class="config-label">Live Price Feed</span>
+              <span class="mono config-value" id="settings-price-feed">&mdash;</span>
             </div>
-            <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;">
-              <span style="color:var(--ink-secondary);">Offline PWA Cache</span>
-              <span class="mono" id="settings-pwa-status" style="text-align:right;">Checking...</span>
+            <div class="config-row">
+              <span class="config-label">Offline PWA Cache</span>
+              <span class="mono config-value" id="settings-pwa-status">Checking...</span>
             </div>
           </div>
 
@@ -610,8 +610,14 @@
       <div id="send-safety-feedback"></div>
 
       <div class="field">
-        <label for="send-amount">Amount (sats)</label>
-        <input class="input input-mono" id="send-amount" type="number" min="1" placeholder="10000" />
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <label for="send-amount">Amount (sats)</label>
+          <span class="mono" id="send-spendable-hint" style="font-size:11.5px;color:var(--ink-muted);">Available: 0 sats</span>
+        </div>
+        <div class="dest-input-row">
+          <input class="input input-mono" id="send-amount" type="number" inputmode="numeric" min="1" placeholder="10000" />
+          <button class="btn btn-secondary btn-sm" id="btn-send-all" type="button" style="flex-shrink:0;">Send All</button>
+        </div>
       </div>
 
       <div class="field">
@@ -667,7 +673,7 @@
 
       <div class="field">
         <label for="recv-amount">Request Specific Amount (optional, sats &mdash; required for BOLT11)</label>
-        <input class="input input-mono" id="recv-amount" type="number" min="0" placeholder="e.g. 25000" />
+        <input class="input input-mono" id="recv-amount" type="number" inputmode="numeric" min="0" placeholder="e.g. 25000" />
       </div>
 
       <div class="qr-stage">

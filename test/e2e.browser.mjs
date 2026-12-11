@@ -361,4 +361,52 @@ describe('Keel Headless Browser E2E Suite', () => {
       await camBrowser.close();
     }
   });
+
+  it('fits a 390x844 phone screen cleanly with zero horizontal overflow and exposes Send All button', async () => {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      isMobile: true,
+      hasTouch: true,
+    });
+    const page = await context.newPage();
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.route('https://mempool.space/api/v1/prices', (r) => r.abort());
+    await page.route('https://api.gemini.com/v1/pubticker/btcusd', (r) => r.abort());
+
+    await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await page.evaluate(() => {
+      document.getElementById('vault-gate').classList.remove('open');
+    });
+
+    // Check Wallet, Safety, Coins, and Vault tabs fit within 390px viewport
+    for (const view of ['wallet', 'safety', 'coins', 'connect']) {
+      await page.click(`.mobile-nav-btn[data-view="${view}"]`);
+      const dims = await page.evaluate(() => ({
+        docW: document.documentElement.scrollWidth,
+        winW: window.innerWidth,
+      }));
+      assert.equal(dims.docW <= dims.winW, true, `View ${view} overflowed 390px viewport (${dims.docW} > ${dims.winW})`);
+    }
+
+    // Open Send modal -> verify Send All button exists and mobile inputs enforce >= 16px (anti-zoom)
+    await page.click('.mobile-nav-btn[data-view="wallet"]');
+    await page.click('#btn-open-send');
+    assert.equal(await page.isVisible('#btn-send-all'), true);
+    const inputFontSize = await page.evaluate(() =>
+      parseFloat(getComputedStyle(document.getElementById('send-amount')).fontSize)
+    );
+    assert.ok(inputFontSize >= 16, `Expected mobile input font-size >= 16px, got ${inputFontSize}px`);
+
+    // Clicking Send All with 0 balance shows graceful toast without error
+    await page.click('#btn-send-all');
+    await page.waitForFunction(
+      () => document.getElementById('toast-tray').textContent.includes('No spendable Ark sats'),
+      { timeout: 3000 }
+    );
+
+    assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`);
+    await context.close();
+  });
 });

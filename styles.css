@@ -1494,8 +1494,9 @@ button, a, input, select, textarea, [role="button"] {
 @media (max-width: 860px) {
   .app-shell {
     grid-template-columns: 1fr;
-    padding: 14px 14px 92px;
-    gap: 14px;
+    min-height: 100dvh;
+    padding: calc(10px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) calc(84px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
+    gap: 12px;
   }
   .sidebar {
     display: none;
@@ -1507,24 +1508,57 @@ button, a, input, select, textarea, [role="button"] {
     display: grid;
   }
   .hero-card {
-    padding: 22px 18px 18px;
+    padding: 18px 15px 16px;
+    gap: 14px;
   }
   .protection-grid {
     grid-template-columns: 1fr;
   }
   .bulkhead-bar {
-    gap: 5px;
+    gap: 4px;
   }
   .vtxo-row {
     grid-template-columns: 1fr;
     gap: 10px;
   }
   .toast-tray {
-    bottom: 78px;
-    left: 14px;
-    right: 14px;
+    bottom: calc(74px + env(safe-area-inset-bottom));
+    left: 12px;
+    right: 12px;
     max-width: none;
   }
+}
+
+/* Network & Vault Configuration Rows */
+.config-list {
+  display: flex;
+  flex-direction: column;
+  font-size: 13px;
+}
+
+.config-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 14px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.config-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 2px;
+}
+
+.config-label {
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.config-value {
+  text-align: right;
+  word-break: break-all;
+  min-width: 0;
 }
 
 /* v1.1 Settings Grid & Encrypted Contact Book */
@@ -1583,6 +1617,115 @@ button, a, input, select, textarea, [role="button"] {
   .settings-grid-v11,
   .contact-add-row {
     grid-template-columns: 1fr;
+  }
+}
+
+/* Phone-Specific Layout Fit (360px - 640px) */
+@media (max-width: 640px) {
+  .card {
+    padding: 16px 14px;
+  }
+  .view-panel {
+    gap: 12px;
+  }
+  .hero-top-row {
+    gap: 8px;
+  }
+  .hero-balance {
+    font-size: clamp(28px, 8.4vw, 38px);
+  }
+  .hero-sub-balance {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    font-size: 12px;
+  }
+  .sub-divider {
+    display: none;
+  }
+  .shield-strip {
+    flex-wrap: nowrap;
+    align-items: center;
+    padding: 10px 12px;
+    gap: 10px;
+  }
+  .shield-strip-link {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .section-header {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  #last-sync-label {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .safety-hero-top {
+    gap: 12px;
+  }
+  .safety-hero-top .button-group {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+    gap: 8px;
+  }
+  .safety-hero-top .button-group .btn {
+    padding: 9px 8px;
+    font-size: 12px;
+    text-align: center;
+    justify-content: center;
+  }
+  .bulkhead-label {
+    font-size: 8.5px;
+    letter-spacing: 0;
+    text-align: center;
+  }
+  .config-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    padding: 9px 0;
+  }
+  .config-label {
+    font-size: 11.5px;
+  }
+  .config-value {
+    text-align: left;
+    font-size: 12px;
+    width: 100%;
+  }
+  .modal-backdrop {
+    padding: calc(10px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom));
+    align-items: center;
+  }
+  .modal {
+    padding: 16px 14px;
+    gap: 11px;
+    max-height: calc(100dvh - 20px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+  .modal-title {
+    font-size: 17px;
+  }
+  .qr-box {
+    min-width: 172px !important;
+    min-height: 172px !important;
+  }
+  .qr-box svg {
+    max-width: 100%;
+    height: auto;
+  }
+  .activity-item {
+    gap: 10px;
+  }
+  .activity-amount {
+    white-space: nowrap;
+  }
+  code,
+  .mono {
+    overflow-wrap: anywhere;
   }
 }
 
