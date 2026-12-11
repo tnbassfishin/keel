@@ -287,6 +287,7 @@ function computeZeroLossScore() {
   return {
     passed: checks.filter(Boolean).length,
     total: 5,
+    checks,
     exitFee,
     onchainBal,
     reserveOk,
@@ -384,7 +385,7 @@ function renderAll() {
   const snap = appState.snapshot;
   if (!snap) return;
 
-  const { passed, total, exitFee, onchainBal, reserveOk } = computeZeroLossScore();
+  const { passed, total, checks, exitFee, onchainBal, reserveOk } = computeZeroLossScore();
   const arkTotal = snap.balanceSummary?.totalSats || 0;
   const arkSpendable = snap.balanceSummary?.spendableSats || 0;
   const combinedSats = arkTotal + onchainBal;
@@ -485,16 +486,24 @@ function renderAll() {
       })
       .join('');
     actEl.querySelectorAll('.activity-item').forEach((el) => {
-      el.addEventListener('click', () => openReceiptModal(Number(el.dataset.movId)));
+      const openItem = () => openReceiptModal(Number(el.dataset.movId));
+      el.addEventListener('click', openItem);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openItem();
+        }
+      });
     });
   }
 
-  // Safety Vault View
-  const offset = 213.6 * (1 - passed / total);
-  const arc = document.getElementById('safety-ring-arc');
-  arc.style.strokeDashoffset = String(offset);
-  arc.style.stroke = passed === total ? 'var(--safe-green)' : 'var(--accent-amber)';
-  document.getElementById('safety-score-num').innerHTML = `${passed}/${total}<span>ACTIVE</span>`;
+  // Safety Vault View — 5-Cell Bulkhead Integrity Bar
+  document.getElementById('safety-score-num').innerHTML = `${passed}/${total}<span>GUARDS ARMED</span>`;
+  document.querySelectorAll('[data-guard-cell]').forEach((cell) => {
+    const idx = Number(cell.dataset.guardCell);
+    const isOk = Boolean(checks[idx]);
+    cell.className = `bulkhead-cell ${isOk ? 'ok' : 'warn'}`;
+  });
 
   // 1. Runway
   const firstExp = snap.firstExpiringHeight;
@@ -1192,7 +1201,14 @@ function bindEvents() {
     document.querySelectorAll('[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === viewName));
   };
   document.querySelectorAll('[data-view]').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
-  document.getElementById('home-shield-strip').addEventListener('click', () => switchView('safety'));
+  const shieldStrip = document.getElementById('home-shield-strip');
+  shieldStrip.addEventListener('click', () => switchView('safety'));
+  shieldStrip.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      switchView('safety');
+    }
+  });
 
   // Units & Theme
   document.querySelectorAll('.unit-btn[data-unit]').forEach((btn) => {

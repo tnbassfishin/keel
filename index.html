@@ -176,7 +176,7 @@
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
           <span class="pill-status ok" id="mobile-shield-pill">Live</span>
-          <button class="btn-ghost" id="mobile-theme-btn" type="button">Theme</button>
+          <button class="btn btn-ghost btn-sm" id="mobile-theme-btn" type="button">Theme</button>
         </div>
       </header>
 
@@ -189,7 +189,7 @@
               <span class="rail-tag ark" id="hero-network-badge">SIGNET</span>
             </div>
             <div style="display:flex;align-items:center;gap:8px;">
-              <button class="btn-ghost" id="btn-sync-now" type="button" style="padding:5px 10px;font-size:12px;">Sync</button>
+              <button class="btn btn-ghost btn-sm" id="btn-sync-now" type="button" style="padding:5px 10px;font-size:12px;">Sync</button>
               <div class="unit-switcher" role="group" aria-label="Display unit">
                 <button class="unit-btn active" data-unit="sats" type="button">sats</button>
                 <button class="unit-btn" data-unit="btc" type="button">BTC</button>
@@ -210,23 +210,23 @@
           <div class="shield-strip" id="home-shield-strip" role="button" tabindex="0">
             <div class="shield-strip-left">
               <div class="shield-icon-badge" aria-hidden="true">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
               </div>
               <div>
                 <div class="shield-strip-title" id="home-shield-title">Zero-Loss Shield Ready</div>
                 <div class="shield-strip-meta" id="home-shield-meta">Delegated auto-refresh active &middot; Watchtower checking...</div>
               </div>
             </div>
-            <span class="shield-strip-link">Inspect Shield &rarr;</span>
+            <span class="shield-strip-link">Inspect &rarr;</span>
           </div>
 
           <div class="action-row">
             <button class="btn btn-primary" id="btn-open-send" type="button">
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
               Send
             </button>
             <button class="btn btn-secondary" id="btn-open-receive" type="button">
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="17" y1="7" x2="7" y2="17"></line><polyline points="17 17 7 17 7 7"></polyline></svg>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="17" y1="7" x2="7" y2="17"></line><polyline points="17 17 7 17 7 7"></polyline></svg>
               Receive
             </button>
           </div>
@@ -241,7 +241,7 @@
             </div>
             <a class="btn btn-amber btn-sm" href="https://signet.2nd.dev" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open Signet Faucet &nearr;</a>
           </div>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border-radius:12px;background:var(--bg-canvas);border:1px solid var(--border-hairline);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:var(--radius-sm);background:var(--bg-canvas);border:1px solid var(--border-hairline);">
             <span class="mono" id="faucet-ark-addr" style="word-break:break-all;font-size:12px;">tark1...</span>
             <button class="btn btn-secondary btn-sm" id="btn-copy-faucet-addr" type="button" style="flex-shrink:0;">Copy Address</button>
           </div>
@@ -262,22 +262,40 @@
       <!-- VIEW 2: ZERO-LOSS SAFETY SHIELD -->
       <section class="view-panel" id="view-safety">
         <div class="card safety-hero">
-          <div class="safety-ring-wrap">
-            <div class="safety-score-ring">
-              <svg width="82" height="82" viewBox="0 0 82 82">
-                <circle cx="41" cy="41" r="34" fill="none" stroke="var(--bg-subtle)" stroke-width="7"></circle>
-                <circle id="safety-ring-arc" cx="41" cy="41" r="34" fill="none" stroke="var(--safe-green)" stroke-width="7" stroke-linecap="round" stroke-dasharray="213.6" stroke-dashoffset="0"></circle>
-              </svg>
-              <div class="safety-score-text" id="safety-score-num">5/5<span>ACTIVE</span></div>
-            </div>
+          <div class="safety-hero-top">
             <div>
-              <h2 class="section-title" style="font-size:20px;">Zero-Loss Protection Vault</h2>
-              <p class="section-subtitle">Real Bark WASM protections + live Zero-Trust Pre-Signed Exit Watchtower.</p>
+              <div class="instrument-label" style="margin-bottom:4px;">Hull Integrity Telemetry</div>
+              <div class="safety-score-readout">
+                <div class="safety-score-num" id="safety-score-num">5/5<span>GUARDS ARMED</span></div>
+              </div>
+              <p class="section-subtitle">Real Bark WASM protections + encrypted local &amp; 24/7 Zero-Trust Watchtower.</p>
+            </div>
+            <div class="button-group">
+              <button class="btn btn-secondary btn-sm" id="btn-sync-watchtower" type="button">Sync Watchtower Now</button>
+              <button class="btn btn-amber btn-sm" id="btn-open-exit-drill" type="button">Emergency L1 Exit</button>
             </div>
           </div>
-          <div class="button-group">
-            <button class="btn btn-secondary btn-sm" id="btn-sync-watchtower" type="button">Sync Watchtower Now</button>
-            <button class="btn btn-amber btn-sm" id="btn-open-exit-drill" type="button">Emergency L1 Exit</button>
+          <div class="bulkhead-bar" id="bulkhead-bar" role="status" aria-label="Zero-loss guard bulkhead status">
+            <div class="bulkhead-slot">
+              <div class="bulkhead-cell ok" data-guard-cell="0"></div>
+              <span class="bulkhead-label">01 Refresh</span>
+            </div>
+            <div class="bulkhead-slot">
+              <div class="bulkhead-cell ok" data-guard-cell="1"></div>
+              <span class="bulkhead-label">02 Guardian</span>
+            </div>
+            <div class="bulkhead-slot">
+              <div class="bulkhead-cell warn" data-guard-cell="2"></div>
+              <span class="bulkhead-label">03 Seed</span>
+            </div>
+            <div class="bulkhead-slot">
+              <div class="bulkhead-cell warn" data-guard-cell="3"></div>
+              <span class="bulkhead-label">04 Cold</span>
+            </div>
+            <div class="bulkhead-slot">
+              <div class="bulkhead-cell ok" data-guard-cell="4"></div>
+              <span class="bulkhead-label">05 Shield</span>
+            </div>
           </div>
         </div>
 
