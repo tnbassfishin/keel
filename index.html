@@ -22,9 +22,9 @@
   <div class="modal-backdrop open" id="vault-gate" role="dialog" aria-modal="true" aria-labelledby="gate-title">
     <div class="modal" style="max-width:480px;">
       <div class="gate-brand-row" style="display:flex;align-items:center;gap:12px;">
-        <div class="brand-mark" aria-hidden="true" style="background:#161412;padding:0;overflow:hidden;">
+        <div class="brand-mark" aria-hidden="true">
           <svg width="34" height="34" viewBox="0 0 64 64" fill="none">
-            <rect width="64" height="64" rx="15" fill="#161412"/>
+            <rect width="64" height="64" rx="15" fill="#141210"/>
             <path d="M21 11H26V39.2L32 43.8L40 37.8L26.5 25.2L39.5 11H45.5L32.4 25L44.5 36.5V41L32 50.4L21 42.2V11Z" fill="#F7F4EE"/>
             <polygon points="32,52.8 34.8,55.6 32,58.4 29.2,55.6" fill="#F29938"/>
           </svg>
@@ -44,14 +44,15 @@
       <!-- UNLOCK EXISTING VAULT PANEL -->
       <div id="gate-unlock-panel" style="display:none;flex-direction:column;gap:12px;">
         <div class="vault-telemetry-note" id="gate-existing-meta">Encrypted vault detected in IndexedDB (AES-256-GCM). Enter passphrase to unlock.</div>
+        <button class="btn btn-primary" id="btn-unlock-biometric" type="button" style="display:none;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 11c0 3.517-1.009 6.799-2.753 9.571m-3.44-2.04.054-.09A13.916 13.916 0 0 0 8 11a4 4 0 1 1 8 0c0 1.017-.07 2.019-.203 3m-2.118 6.844A21.88 21.88 0 0 0 15.171 17m3.839 1.132c.645-2.266.99-4.659.99-7.132A8 8 0 0 0 8 4.07M3 15.364c.64-1.319 1-2.8 1-4.364 0-1.457.39-2.823 1.07-4"></path></svg>
+          Unlock with Face ID / Biometrics
+        </button>
+        <div class="gate-divider" id="gate-bio-divider" style="display:none;">Or Enter Passphrase</div>
         <div class="field">
           <label for="unlock-passphrase">Vault Passphrase</label>
           <input class="input" id="unlock-passphrase" type="password" placeholder="Enter your vault passphrase" autocomplete="current-password" />
         </div>
-        <button class="btn btn-primary" id="btn-unlock-biometric" type="button" style="display:none;align-items:center;justify-content:center;gap:8px;">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 11c0 3.517-1.009 6.799-2.753 9.571m-3.44-2.04.054-.09A13.916 13.916 0 0 0 8 11a4 4 0 1 1 8 0c0 1.017-.07 2.019-.203 3m-2.118 6.844A21.88 21.88 0 0 0 15.171 17m3.839 1.132c.645-2.266.99-4.659.99-7.132A8 8 0 0 0 8 4.07M3 15.364c.64-1.319 1-2.8 1-4.364 0-1.457.39-2.823 1.07-4"></path></svg>
-          Unlock with Face ID / Biometrics
-        </button>
         <button class="btn btn-primary" id="btn-unlock-vault" type="button">Unlock Keel</button>
         <button class="btn btn-ghost" id="btn-switch-to-new" type="button">Or create / restore a different wallet</button>
       </div>
@@ -112,9 +113,9 @@
     <aside class="sidebar" aria-label="Primary Navigation">
       <div>
         <div class="brand">
-          <div class="brand-mark" aria-hidden="true" style="background:#161412;padding:0;overflow:hidden;">
+          <div class="brand-mark" aria-hidden="true">
             <svg width="34" height="34" viewBox="0 0 64 64" fill="none">
-              <rect width="64" height="64" rx="15" fill="#161412"/>
+              <rect width="64" height="64" rx="15" fill="#141210"/>
               <path d="M21 11H26V39.2L32 43.8L40 37.8L26.5 25.2L39.5 11H45.5L32.4 25L44.5 36.5V41L32 50.4L21 42.2V11Z" fill="#F7F4EE"/>
               <polygon points="32,52.8 34.8,55.6 32,58.4 29.2,55.6" fill="#F29938"/>
             </svg>
@@ -170,9 +171,9 @@
     <main class="main-stage">
       <header class="topbar-mobile">
         <div style="display:flex;align-items:center;gap:10px;">
-          <div class="brand-mark" style="width:30px;height:30px;background:#161412;padding:0;overflow:hidden;">
+          <div class="brand-mark" style="width:30px;height:30px;">
             <svg width="30" height="30" viewBox="0 0 64 64" fill="none">
-              <rect width="64" height="64" rx="15" fill="#161412"/>
+              <rect width="64" height="64" rx="15" fill="#141210"/>
               <path d="M21 11H26V39.2L32 43.8L40 37.8L26.5 25.2L39.5 11H45.5L32.4 25L44.5 36.5V41L32 50.4L21 42.2V11Z" fill="#F7F4EE"/>
               <polygon points="32,52.8 34.8,55.6 32,58.4 29.2,55.6" fill="#F29938"/>
             </svg>
@@ -180,8 +181,10 @@
           <span class="brand-title">Keel</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
-          <span class="pill-status ok" id="mobile-shield-pill">Live</span>
-          <button class="btn btn-ghost btn-sm" id="mobile-theme-btn" type="button">Theme</button>
+          <span class="pill-status ok" id="mobile-shield-pill">5/5</span>
+          <button class="icon-btn" id="mobile-theme-btn" type="button" aria-label="Toggle color theme" title="Toggle color theme">
+            <svg id="mobile-theme-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+          </button>
         </div>
       </header>
 
@@ -191,7 +194,7 @@
           <div class="hero-top-row">
             <div style="display:flex;align-items:center;gap:10px;">
               <span class="hero-label">Total Self-Custodial Balance</span>
-              <span class="rail-tag ark" id="hero-network-badge">SIGNET</span>
+              <span class="rail-tag ark" id="hero-network-badge"><span class="network-beacon" aria-hidden="true"></span><span id="hero-network-text">SIGNET</span></span>
             </div>
             <div style="display:flex;align-items:center;gap:8px;">
               <button class="btn btn-ghost btn-sm" id="btn-sync-now" type="button" style="padding:5px 10px;font-size:12px;">Sync</button>
@@ -310,7 +313,7 @@
             <div>
               <div class="protection-top">
                 <div>
-                  <h3 class="protection-title">1. Delegated Auto-Refresh</h3>
+                  <h3 class="protection-title"><span class="guard-index">01</span>Delegated Auto-Refresh</h3>
                   <p class="protection-desc">Uses Bark's native <code>autoRefreshStrategy: "delegated"</code> to automatically refresh expiring VTXOs into fresh rounds.</p>
                 </div>
                 <span class="pill-status ok" id="pill-autorefresh">Armed</span>
@@ -335,7 +338,7 @@
             <div>
               <div class="protection-top">
                 <div>
-                  <h3 class="protection-title">2. Pre-Signed Exit &amp; Watchtower</h3>
+                  <h3 class="protection-title"><span class="guard-index">02</span>Pre-Signed Exit &amp; Watchtower</h3>
                   <p class="protection-desc">Caches pre-signed P2A CPFP exit packages locally in IndexedDB, with optional 24/7 remote Watchtower relay (zero private keys).</p>
                 </div>
                 <span class="pill-status ok" id="pill-watchtower">Local Guardian</span>
@@ -369,17 +372,17 @@
             <div>
               <div class="protection-top">
                 <div>
-                  <h3 class="protection-title">3. Encrypted Recovery Capsule</h3>
+                  <h3 class="protection-title"><span class="guard-index">03</span>Encrypted Recovery Capsule</h3>
                   <p class="protection-desc">Real BIP-39 phrase + VTXO xpub + serialized VTXOs + pre-signed exits sealed with AES-256-GCM (600k PBKDF2 + AAD).</p>
                 </div>
                 <span class="pill-status warn" id="pill-backup-status">Verify Seed</span>
               </div>
-              <div style="margin-top:14px;padding:12px;border-radius:12px;background:var(--bg-canvas);border:1px solid var(--border-hairline);font-size:12.5px;">
-                <div style="display:flex;justify-content:space-between;margin-bottom:4px;gap:8px;">
+              <div class="meta-plate">
+                <div class="meta-plate-row">
                   <span style="color:var(--ink-secondary);">Real VTXO xpub</span>
                   <span class="mono" id="recovery-xpub-short" style="overflow:hidden;text-overflow:ellipsis;max-width:210px;">...</span>
                 </div>
-                <div style="display:flex;justify-content:space-between;">
+                <div class="meta-plate-row">
                   <span style="color:var(--ink-secondary);">Wallet Fingerprint</span>
                   <span class="mono" id="recovery-fingerprint">...</span>
                 </div>
@@ -396,7 +399,7 @@
             <div>
               <div class="protection-top">
                 <div>
-                  <h3 class="protection-title">4. Auto-Vault Cold Sweep</h3>
+                  <h3 class="protection-title"><span class="guard-index">04</span>Auto-Vault Cold Sweep</h3>
                   <p class="protection-desc">Cooperatively offboards your Ark balance straight to your hardware wallet Taproot address on Bitcoin Layer 1.</p>
                 </div>
                 <span class="pill-status ok" id="pill-cold-sweep">Ready</span>
@@ -419,27 +422,27 @@
           <div class="card card-compact protection-card full-span">
             <div class="protection-top">
               <div>
-                <h3 class="protection-title">5. Mistake-Proof Send Guardrails</h3>
+                <h3 class="protection-title"><span class="guard-index">05</span>Mistake-Proof Send Guardrails</h3>
                 <p class="protection-desc">Runs client-side before Bark ever signs: blocks invisible &amp; non-ASCII look-alike spoofing, enforces Hold-to-Send for large transfers, and gives a 5-Second Undo Recall buffer.</p>
               </div>
               <span class="pill-status ok" id="pill-send-guard">Active</span>
             </div>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;">
-              <div class="switch-row" style="border:1px solid var(--border-hairline);border-radius:12px;padding:12px 14px;">
+            <div class="guardrail-grid">
+              <div class="guardrail-tile">
                 <div>
                   <div class="switch-label">Homoglyph &amp; Spoof Shield</div>
                   <div class="switch-hint">Blocks look-alike Unicode chars</div>
                 </div>
                 <label class="toggle"><input type="checkbox" id="toggle-homoglyph" checked /><span class="toggle-slider"></span></label>
               </div>
-              <div class="switch-row" style="border:1px solid var(--border-hairline);border-radius:12px;padding:12px 14px;">
+              <div class="guardrail-tile">
                 <div>
                   <div class="switch-label">5-Second Undo Recall</div>
                   <div class="switch-hint">Delays real broadcast by 5s</div>
                 </div>
                 <label class="toggle"><input type="checkbox" id="toggle-undo-buffer" checked /><span class="toggle-slider"></span></label>
               </div>
-              <div class="field" style="border:1px solid var(--border-hairline);border-radius:12px;padding:10px 14px;">
+              <div class="guardrail-tile field-tile field">
                 <label for="input-cooloff-sats">Hold-to-Send Threshold (sats)</label>
                 <input class="input input-mono" id="input-cooloff-sats" type="number" value="100000" step="10000" style="padding:7px 10px;" />
               </div>
@@ -497,11 +500,11 @@
             </div>
             <div class="config-row">
               <span class="config-label">Primary Ark Address</span>
-              <span class="mono config-value" id="settings-ark-addr">&mdash;</span>
+              <span class="mono config-value copyable-mono" id="settings-ark-addr" role="button" tabindex="0" title="Click to copy Ark address">&mdash;</span>
             </div>
             <div class="config-row">
               <span class="config-label">BDK L1 Exit Reserve Address</span>
-              <span class="mono config-value" id="settings-l1-addr">&mdash;</span>
+              <span class="mono config-value copyable-mono" id="settings-l1-addr" role="button" tabindex="0" title="Click to copy L1 Exit Reserve address">&mdash;</span>
             </div>
             <div class="config-row">
               <span class="config-label">Mailbox Identifier</span>
@@ -566,47 +569,66 @@
           </div>
         </div>
 
-        <!-- BIOMETRIC UNLOCK & ZERO-LOSS ALERTS (v1.2) -->
+        <!-- BIOMETRIC UNLOCK & ZERO-LOSS ALERTS — SPLIT-LEDGER CONTROL BAY (v1.2) -->
         <div class="card">
           <div class="section-header">
             <div>
-              <h2 class="section-title">Biometric Unlock &amp; Zero-Loss Alerts</h2>
-              <p class="section-subtitle">Unlock locally with Face ID / Touch ID (WebAuthn PRF) and receive instant Watchtower alerts via ntfy.sh, Discord, Slack, or PWA notifications.</p>
+              <h2 class="section-title">Vault Access &amp; Zero-Loss Alerts</h2>
+              <p class="section-subtitle">Local hardware-backed passkey unlock paired with SSRF-hardened Watchtower &amp; device notifications.</p>
             </div>
-            <span class="pill-status ok" id="biometric-status-pill">Off</span>
           </div>
 
-          <div class="settings-grid-v11">
-            <div class="field">
-              <label for="biometric-enroll-pass">Face ID / Touch ID Passkey Unlock (Local Only)</label>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <input class="input" id="biometric-enroll-pass" type="password" placeholder="Confirm vault passphrase once to enable" autocomplete="current-password" style="flex:1;min-width:180px;" />
-                <button class="btn btn-primary btn-sm" id="btn-enable-biometric" type="button">Enable Biometrics</button>
-                <button class="btn btn-ghost btn-sm" id="btn-disable-biometric" type="button" style="display:none;color:var(--danger-red);">Disable</button>
+          <div class="vault-control-bay">
+            <!-- Left Pane: Local Biometric Passkey PRF -->
+            <div class="vault-bay-pane">
+              <div style="display:flex;flex-direction:column;gap:10px;">
+                <div class="vault-bay-head">
+                  <span class="vault-bay-title">Face ID / Touch ID Unlock</span>
+                  <span class="pill-status warn" id="biometric-status-pill">Off</span>
+                </div>
+                <div class="vault-bay-hint" id="biometric-helper-text">Wraps your local passphrase using hardware-backed WebAuthn PRF + AES-256-GCM. Passphrase always stays your universal backup.</div>
+                <div class="field">
+                  <label for="biometric-enroll-pass">Confirm Vault Passphrase Once</label>
+                  <div class="biometric-enroll-row">
+                    <input class="input" id="biometric-enroll-pass" type="password" placeholder="Current passphrase" autocomplete="current-password" />
+                    <button class="btn btn-primary btn-sm" id="btn-enable-biometric" type="button">Enable</button>
+                  </div>
+                </div>
               </div>
-              <div id="biometric-helper-text" style="font-size:12px;color:var(--ink-muted);margin-top:4px;">Wraps your local passphrase using hardware-backed WebAuthn PRF + AES-256-GCM. Passphrase always stays your universal backup.</div>
+              <div class="button-group">
+                <button class="btn btn-ghost btn-sm" id="btn-disable-biometric" type="button" style="display:none;color:var(--danger-red);">Disable Biometric Unlock</button>
+                <button class="btn btn-ghost btn-sm" id="btn-enable-browser-notifs" type="button">Enable Device Notifications</button>
+              </div>
             </div>
-          </div>
 
-          <div class="settings-grid-v11" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border-hairline);">
-            <div class="field">
-              <label for="input-alert-webhook">Watchtower Alert Webhook (HTTPS: ntfy.sh, Discord, Slack, or custom)</label>
-              <input class="input input-mono" id="input-alert-webhook" type="text" placeholder="https://ntfy.sh/your-private-keel-topic" maxlength="512" />
-            </div>
-            <div class="field">
-              <label for="select-alert-format">Alert Payload Format</label>
-              <select class="select" id="select-alert-format">
-                <option value="auto" selected>Auto (ntfy / Discord / Slack / JSON)</option>
-                <option value="ntfy">ntfy Push Notification (Plain Text)</option>
-                <option value="json">Generic JSON Webhook</option>
-              </select>
+            <!-- Right Pane: Remote Watchtower Webhook Alerts -->
+            <div class="vault-bay-pane">
+              <div style="display:flex;flex-direction:column;gap:10px;">
+                <div class="vault-bay-head">
+                  <span class="vault-bay-title">Watchtower Push / Webhook Alerts</span>
+                  <span class="rail-tag">HTTPS</span>
+                </div>
+                <div class="field">
+                  <label for="input-alert-webhook">Webhook URL (ntfy.sh, Discord, Slack, or JSON)</label>
+                  <input class="input input-mono" id="input-alert-webhook" type="text" placeholder="https://ntfy.sh/your-private-keel-topic" maxlength="512" />
+                </div>
+                <div class="field">
+                  <label for="select-alert-format">Payload Format</label>
+                  <select class="select" id="select-alert-format">
+                    <option value="auto" selected>Auto (ntfy / Discord / Slack / JSON)</option>
+                    <option value="ntfy">ntfy Push Notification (Plain Text)</option>
+                    <option value="json">Generic JSON Webhook</option>
+                  </select>
+                </div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                <div class="button-group">
+                  <button class="btn btn-secondary btn-sm" id="btn-test-alert" type="button">Save &amp; Send Test Alert</button>
+                </div>
+                <div class="vault-bay-hint" id="alert-config-status">Fires on VTXO expiry warning (~48h), exit broadcast, or L1 confirmation. Zero keys leave your device.</div>
+              </div>
             </div>
           </div>
-          <div class="button-group" style="margin-top:12px;">
-            <button class="btn btn-secondary btn-sm" id="btn-test-alert" type="button">Save &amp; Send Test Alert</button>
-            <button class="btn btn-ghost btn-sm" id="btn-enable-browser-notifs" type="button">Enable Device Notifications</button>
-          </div>
-          <div id="alert-config-status" style="font-size:12px;color:var(--ink-muted);margin-top:6px;">Alerts fire when VTXOs near expiry, an emergency exit wave broadcasts, or L1 exits confirm. Zero keys or seeds ever leave your device.</div>
         </div>
 
         <!-- ENCRYPTED CONTACT BOOK (v1.1) -->

@@ -367,6 +367,13 @@ function applyTheme() {
   localStorage.setItem('bark_theme', appState.theme);
   const lbl = document.getElementById('theme-toggle-label');
   if (lbl) lbl.textContent = appState.theme === 'dark' ? 'Switch to Warm Paper' : 'Switch to Dark Obsidian';
+  const mobileIcon = document.getElementById('mobile-theme-icon');
+  if (mobileIcon) {
+    mobileIcon.innerHTML =
+      appState.theme === 'dark'
+        ? '<circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>'
+        : '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>';
+  }
 }
 
 function syncModalBodyLock() {
@@ -571,10 +578,18 @@ function renderAll() {
 
   // Sidebar & Header
   document.getElementById('sidebar-network-label').textContent = `Built on Bark · ${snap.network}`;
-  document.getElementById('hero-network-badge').textContent = snap.network.toUpperCase();
+  const netBadge = document.getElementById('hero-network-badge');
+  const netText = document.getElementById('hero-network-text');
+  if (netText) netText.textContent = snap.network.toUpperCase();
+  else if (netBadge) netBadge.textContent = snap.network.toUpperCase();
+  if (netBadge) netBadge.classList.toggle('mainnet-beacon', snap.network === 'Bitcoin');
   document.getElementById('nav-safety-badge').textContent = `${passed}/${total}`;
   document.getElementById('nav-safety-badge').className = `nav-badge ${passed < total ? 'warn' : ''}`;
-  document.getElementById('mobile-shield-pill').textContent = `${passed}/${total} Safe`;
+  const mobPill = document.getElementById('mobile-shield-pill');
+  if (mobPill) {
+    mobPill.textContent = `${passed}/${total}`;
+    mobPill.className = `pill-status ${passed < total ? 'warn' : 'ok'}`;
+  }
   document.getElementById('nav-vtxo-count').textContent = String(spendableVtxos.length);
   document.getElementById('block-height-chip').textContent = tip > 0 ? `#${tip.toLocaleString('en-US')}` : '#syncing';
   document.getElementById('server-dot').classList.toggle('offline', !snap.connectedServer);
@@ -2463,6 +2478,28 @@ function bindEvents() {
     try { localStorage.removeItem('keel_has_vault'); } catch { /* ignore */ }
     location.reload();
   });
+
+  // Click-to-copy telemetry addresses in Network & Vault
+  [
+    ['settings-ark-addr', 'Primary Ark address'],
+    ['settings-l1-addr', 'BDK L1 Exit Reserve address'],
+  ].forEach(([id, label]) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const copyVal = async () => {
+      const text = (el.textContent || '').trim();
+      if (!text || text === '—') return;
+      await navigator.clipboard?.writeText(text).catch(() => {});
+      showToast(`Copied ${label}!`);
+    };
+    el.addEventListener('click', copyVal);
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        copyVal();
+      }
+    });
+  });
 }
 
 async function boot() {
@@ -2499,7 +2536,14 @@ async function boot() {
       document.getElementById('gate-restore-panel').style.display = 'none';
       document.getElementById('gate-unlock-panel').style.display = 'flex';
       const bioBtn = document.getElementById('btn-unlock-biometric');
+      const bioDivider = document.getElementById('gate-bio-divider');
+      const passUnlockBtn = document.getElementById('btn-unlock-vault');
       if (bioBtn) bioBtn.style.display = hasBio ? 'inline-flex' : 'none';
+      if (bioDivider) bioDivider.style.display = hasBio ? 'flex' : 'none';
+      if (passUnlockBtn) {
+        passUnlockBtn.classList.toggle('btn-primary', !hasBio);
+        passUnlockBtn.classList.toggle('btn-secondary', hasBio);
+      }
       document.getElementById('gate-existing-meta').textContent = hasBio
         ? `Encrypted ${meta?.network || 'Signet'} vault ready. Unlock with Face ID / Biometrics or your passphrase.`
         : `Encrypted ${meta?.network || 'Signet'} vault stored in IndexedDB (AES-256-GCM). Enter passphrase to unlock.`;
