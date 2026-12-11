@@ -1,5 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,27 +10,85 @@ import {
   decryptRecoveryCapsule,
   scanDestinationSafety,
   escapeHtml,
-  deriveWatchtowerAuthToken,
+  generateWatchtowerSecret,
+  deriveVaultIdFromSecret,
+  generateSessionAesKey,
+  encryptWithSessionKey,
+  decryptWithSessionKey,
+  parseStrictSatoshis,
+  isValidOnchainAddressForNetwork,
+  formatAmount,
 } from '../src/zero-loss-engine.js';
 import {
   createWatchtowerServer,
   normalizeEsploraUrl,
   containsForbiddenSecrets,
+  isValidRawTxHex,
 } from '../watchtower/server.js';
 
-describe('Zero-Loss Crypto & Sanitization', () => {
-  it('encrypts and decrypts a recovery capsule with AES-256-GCM and rejects wrong passphrases', async () => {
+const VALID_TX_HEX_WAVE0 = '02000000' + 'ab'.repeat(80);
+const VALID_TX_HEX_WAVE1 = '02000000' + 'cd'.repeat(80);
+const VALID_TXID_WAVE0 = '1'.repeat(64);
+const VALID_TXID_WAVE1 = '2'.repeat(64);
+
+describe('Zero-Loss Crypto, Validation & Sanitization', () => {
+  it('encrypts and decrypts keel-vault-v2 (600k PBKDF2 + AAD) and rejects tampered headers (F-04)', async () => {
     const secretPayload = { mnemonic: 'abandon abandon abandon about', network: 'Signet' };
     const capsule = await encryptRecoveryCapsule(secretPayload, 'super-strong-pass', 10);
 
-    assert.equal(capsule.format, 'bark-zero-loss-capsule-v1');
+    assert.equal(capsule.format, 'keel-vault-v2');
     assert.equal(capsule.cipher, 'AES-256-GCM');
+    assert.equal(capsule.iterations, 600_000);
+    assert.equal(capsule.kdf, 'PBKDF2-SHA256-600000');
     assert.ok(!JSON.stringify(capsule).includes('abandon'));
 
     const decrypted = await decryptRecoveryCapsule(capsule, 'super-strong-pass');
     assert.deepEqual(decrypted, secretPayload);
 
+    // Wrong passphrase must reject
     await assert.rejects(() => decryptRecoveryCapsule(capsule, 'wrong-passphrase'));
+
+    // Tampering with AAD-bound metadata must fail authentication
+    const tamperedKdf = { ...capsule, kdf: 'PBKDF2-SHA256-1000' };
+    await assert.rejects(() => decryptRecoveryCapsule(tamperedKdf, 'super-strong-pass'));
+
+    // Truncated salt or IV must be rejected before WebCrypto decrypt
+    const shortSalt = { ...capsule, salt: Buffer.from('short').toString('base64') };
+    await assert.rejects(
+      () => decryptRecoveryCapsule(shortSalt, 'super-strong-pass'),
+      /Malformed capsule cryptographic parameters/
+    );
+    const shortIv = { ...capsule, iv: Buffer.from('tiny').toString('base64') };
+    await assert.rejects(
+      () => decryptRecoveryCapsule(shortIv, 'super-strong-pass'),
+      /Malformed capsule cryptographic parameters/
+    );
+  });
+
+  it('maintains backwards-compatible decryption for legacy bark-zero-loss-capsule-v1 (F-04)', async () => {
+    const enc = new TextEncoder();
+    const salt = crypto.randomBytes(16);
+    const iv = crypto.randomBytes(12);
+    const keyMaterial = await crypto.subtle.importKey('raw', enc.encode('legacy-pass-123'), 'PBKDF2', false, ['deriveKey']);
+    const aesKey = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations: 210_000, hash: 'SHA-256' },
+      keyMaterial,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt']
+    );
+    const payload = { mnemonic: 'legacy test words', network: 'Signet' };
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, enc.encode(JSON.stringify(payload))));
+    const legacyCapsule = {
+      format: 'bark-zero-loss-capsule-v1',
+      cipher: 'AES-256-GCM',
+      kdf: 'PBKDF2-SHA256-210000',
+      salt: salt.toString('base64'),
+      iv: iv.toString('base64'),
+      ciphertext: Buffer.from(ct).toString('base64'),
+    };
+    const decoded = await decryptRecoveryCapsule(legacyCapsule, 'legacy-pass-123');
+    assert.deepEqual(decoded, payload);
   });
 
   it('enforces minimum passphrase length', async () => {
@@ -37,6 +96,62 @@ describe('Zero-Loss Crypto & Sanitization', () => {
       () => encryptRecoveryCapsule({ a: 1 }, 'short', 10),
       /at least 10 characters/
     );
+  });
+
+  it('generates 256-bit random Watchtower secrets and unguessable vault IDs (F-01)', async () => {
+    const s1 = generateWatchtowerSecret();
+    const s2 = generateWatchtowerSecret();
+    assert.equal(s1.length, 64);
+    assert.match(s1, /^[0-9a-f]{64}$/);
+    assert.notEqual(s1, s2);
+
+    const v1 = await deriveVaultIdFromSecret(s1);
+    const v1Again = await deriveVaultIdFromSecret(s1);
+    const v2 = await deriveVaultIdFromSecret(s2);
+    assert.match(v1, /^kv_[0-9a-f]{32}$/);
+    assert.equal(v1, v1Again);
+    assert.notEqual(v1, v2);
+
+    await assert.rejects(() => deriveVaultIdFromSecret('too-short'), /Invalid watchtower secret/);
+  });
+
+  it('encrypts local exit snapshots with a non-extractable session AES-256-GCM key (F-02)', async () => {
+    const keyA = await generateSessionAesKey();
+    const keyB = await generateSessionAesKey();
+    assert.equal(keyA.extractable, false);
+
+    const snapshot = { presignedExits: { waves: [{ wave: 0 }] }, tipHeight: 280000 };
+    const encrypted = await encryptWithSessionKey(keyA, snapshot);
+    assert.ok(!JSON.stringify(encrypted).includes('280000'));
+
+    const decrypted = await decryptWithSessionKey(keyA, encrypted);
+    assert.deepEqual(decrypted, snapshot);
+
+    await assert.rejects(() => decryptWithSessionKey(keyB, encrypted));
+  });
+
+  it('strictly validates satoshi integers and on-chain network addresses (F-05)', () => {
+    assert.equal(parseStrictSatoshis('10000'), 10000);
+    assert.equal(parseStrictSatoshis('2100000000000000'), 2100000000000000);
+    assert.equal(parseStrictSatoshis('0', { allowZero: true }), 0);
+    assert.equal(parseStrictSatoshis('0'), null);
+    assert.equal(parseStrictSatoshis('1e6'), null);
+    assert.equal(parseStrictSatoshis('10.5'), null);
+    assert.equal(parseStrictSatoshis('-500'), null);
+    assert.equal(parseStrictSatoshis('2100000000000001'), null);
+    assert.equal(parseStrictSatoshis('100sats'), null);
+
+    // Signet vs Mainnet Taproot/SegWit prefix enforcement
+    const signetAddr = 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx';
+    const mainnetAddr = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+    assert.equal(isValidOnchainAddressForNetwork(signetAddr, 'Signet'), true);
+    assert.equal(isValidOnchainAddressForNetwork(mainnetAddr, 'Signet'), false);
+    assert.equal(isValidOnchainAddressForNetwork(mainnetAddr, 'Bitcoin'), true);
+    assert.equal(isValidOnchainAddressForNetwork(signetAddr, 'Bitcoin'), false);
+  });
+
+  it('marks USD formatting as approximate estimate (F-10)', () => {
+    assert.ok(formatAmount(100_000_000, 'usd').startsWith('~$'));
   });
 
   it('blocks Cyrillic homoglyphs and invisible Unicode spoofing characters', () => {
@@ -61,13 +176,11 @@ describe('Zero-Loss Crypto & Sanitization', () => {
     assert.equal(escaped, '&lt;img src=x onerror=&quot;alert(1)&quot;&gt;&#39;&#96;');
   });
 
-  it('derives deterministic Watchtower auth tokens from public identity', async () => {
-    const t1 = await deriveWatchtowerAuthToken('ABCD1234', 'xpub6test');
-    const t2 = await deriveWatchtowerAuthToken('ABCD1234', 'xpub6test');
-    const t3 = await deriveWatchtowerAuthToken('ABCD1234', 'xpub6other');
-    assert.equal(t1.length, 64);
-    assert.equal(t1, t2);
-    assert.notEqual(t1, t3);
+  it('never retains plaintext mnemonics on session objects (F-02 static invariant)', () => {
+    const engineSrc = fs.readFileSync(path.resolve('src/bark-wasm-engine.js'), 'utf8');
+    const appSrc = fs.readFileSync(path.resolve('src/app.js'), 'utf8');
+    assert.ok(!engineSrc.includes('this.mnemonic ='), 'BarkWasmSession must not retain this.mnemonic');
+    assert.ok(!appSrc.includes('appState.mnemonic'), 'appState must not retain plaintext mnemonic');
   });
 });
 
@@ -75,10 +188,40 @@ describe('Hardened Zero-Trust Watchtower Server', () => {
   let server;
   let baseUrl;
   let tmpDir;
+  const mockState = {
+    tipHeight: 200_050,
+    confirmedTxids: new Set(),
+    packageBroadcasts: [],
+  };
+
+  async function mockEsploraFetch(url, opts = {}) {
+    const u = String(url);
+    if (u.endsWith('/blocks/tip/height')) {
+      return new Response(String(mockState.tipHeight), { status: 200 });
+    }
+    const statusMatch = u.match(/\/tx\/([0-9a-fA-F]{64})\/status$/);
+    if (statusMatch) {
+      const confirmed = mockState.confirmedTxids.has(statusMatch[1]);
+      return new Response(JSON.stringify({ confirmed }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.endsWith('/txs/package') && opts.method === 'POST') {
+      const parsed = JSON.parse(opts.body);
+      mockState.packageBroadcasts.push(parsed);
+      return new Response(JSON.stringify({ package_msg: 'success' }), { status: 200 });
+    }
+    return new Response('not mocked', { status: 404 });
+  }
 
   before(async () => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bark-wt-test-'));
-    server = createWatchtowerServer({ dataDir: tmpDir, enableBackgroundLoop: false });
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keel-wt-test-'));
+    server = createWatchtowerServer({
+      dataDir: tmpDir,
+      enableBackgroundLoop: false,
+      esploraFetchImpl: mockEsploraFetch,
+    });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const { port } = server.address();
     baseUrl = `http://127.0.0.1:${port}`;
@@ -95,10 +238,15 @@ describe('Hardened Zero-Trust Watchtower Server', () => {
     assert.throws(() => normalizeEsploraUrl('https://evil.example.com'), /allowlist/);
   });
 
-  it('detects forbidden secret keys in payloads', () => {
+  it('detects forbidden secret keys and validates raw tx hex (F-05)', () => {
     assert.equal(containsForbiddenSecrets({ mnemonic: 'word1 word2' }), true);
     assert.equal(containsForbiddenSecrets({ nested: { xprv: 'xprv9...' } }), true);
     assert.equal(containsForbiddenSecrets({ encryptedCapsule: { ciphertext: 'abc' } }), false);
+
+    assert.equal(isValidRawTxHex(VALID_TX_HEX_WAVE0), true);
+    assert.equal(isValidRawTxHex('not-hex-at-all'), false);
+    assert.equal(isValidRawTxHex('deadbeef'), false); // too short
+    assert.equal(isValidRawTxHex(VALID_TX_HEX_WAVE0 + 'a'), false); // odd length
   });
 
   it('serves /health with security headers', async () => {
@@ -110,28 +258,72 @@ describe('Hardened Zero-Trust Watchtower Server', () => {
     assert.equal(data.status, 'online');
   });
 
-  it('rejects plaintext mnemonics and SSRF esploraAddress with HTTP 400', async () => {
-    const secretRes = await fetch(`${baseUrl}/api/v1/vaults/vaultA123/sync`, {
+  it('requires mandatory Bearer token (>= 32 chars) on all vault routes (F-01)', async () => {
+    const noAuthSync = await fetch(`${baseUrl}/api/v1/vaults/kv_missingauth01/sync`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ vtxos: [] }),
+    });
+    assert.equal(noAuthSync.status, 401);
+
+    const shortAuthSync = await fetch(`${baseUrl}/api/v1/vaults/kv_shortauth001/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer too-short' },
+      body: JSON.stringify({ vtxos: [] }),
+    });
+    assert.equal(shortAuthSync.status, 401);
+
+    const noAuthGet = await fetch(`${baseUrl}/api/v1/vaults/kv_missingauth01`);
+    assert.equal(noAuthGet.status, 401);
+
+    const noAuthCap = await fetch(`${baseUrl}/api/v1/vaults/kv_missingauth01/capsule`);
+    assert.equal(noAuthCap.status, 401);
+
+    const noAuthCheck = await fetch(`${baseUrl}/api/v1/vaults/kv_missingauth01/check`, { method: 'POST' });
+    assert.equal(noAuthCheck.status, 401);
+  });
+
+  it('rejects plaintext mnemonics, SSRF URLs, bad VTXO heights, and bad txHex with HTTP 400 (F-05)', async () => {
+    const token = generateWatchtowerSecret();
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+    const secretRes = await fetch(`${baseUrl}/api/v1/vaults/kv_validate0001/sync`, {
+      method: 'POST',
+      headers,
       body: JSON.stringify({ mnemonic: 'abandon ability' }),
     });
     assert.equal(secretRes.status, 400);
 
-    const ssrfRes = await fetch(`${baseUrl}/api/v1/vaults/vaultA123/sync`, {
+    const ssrfRes = await fetch(`${baseUrl}/api/v1/vaults/kv_validate0001/sync`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ esploraAddress: 'http://127.0.0.1:6379' }),
     });
     assert.equal(ssrfRes.status, 400);
+
+    const badExpiryRes = await fetch(`${baseUrl}/api/v1/vaults/kv_validate0001/sync`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ vtxos: [{ id: 'v1', amountSats: 5000, expiryHeight: -10 }] }),
+    });
+    assert.equal(badExpiryRes.status, 400);
+
+    const badTxHexRes = await fetch(`${baseUrl}/api/v1/vaults/kv_validate0001/sync`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        presignedExits: { waves: [{ wave: 0, packages: [{ vtxoId: 'v1', exit: { txHex: 'zzzz_not_hex' } }] }] },
+      }),
+    });
+    assert.equal(badTxHexRes.status, 400);
   });
 
-  it('enforces per-vault bearer authentication on sync, read, and capsule fetch', async () => {
-    const validToken = 'a'.repeat(64);
-    const wrongToken = 'b'.repeat(64);
+  it('enforces per-vault bearer auth and isolates vaults into 0600 files (F-01, F-08)', async () => {
+    const validToken = generateWatchtowerSecret();
+    const wrongToken = generateWatchtowerSecret();
+    const vaultId = await deriveVaultIdFromSecret(validToken);
 
-    // First sync binds vault to hashed bearer token
-    const createRes = await fetch(`${baseUrl}/api/v1/vaults/vaultAuth1/sync`, {
+    const createRes = await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/sync`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -141,13 +333,19 @@ describe('Hardened Zero-Trust Watchtower Server', () => {
         network: 'Signet',
         esploraAddress: 'https://esplora.signet.2nd.dev',
         vtxos: [{ id: 'vtxo_1', amountSats: 50000, expiryHeight: 400000 }],
-        encryptedCapsule: { format: 'bark-zero-loss-capsule-v1', ciphertext: 'opaque' },
+        encryptedCapsule: { format: 'keel-vault-v2', ciphertext: 'opaque' },
       }),
     });
     assert.equal(createRes.status, 200);
 
+    // Verify per-vault file created with 0600 mode
+    const vaultFile = path.join(tmpDir, 'vaults', `${vaultId}.json`);
+    assert.ok(fs.existsSync(vaultFile));
+    const mode = fs.statSync(vaultFile).mode & 0o777;
+    assert.equal(mode, 0o600);
+
     // Unauthorized overwrite must be rejected with 403
-    const hijackRes = await fetch(`${baseUrl}/api/v1/vaults/vaultAuth1/sync`, {
+    const hijackRes = await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/sync`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -157,16 +355,156 @@ describe('Hardened Zero-Trust Watchtower Server', () => {
     });
     assert.equal(hijackRes.status, 403);
 
-    // Unauthorized capsule read must be rejected with 403
-    const unauthRead = await fetch(`${baseUrl}/api/v1/vaults/vaultAuth1/capsule`);
-    assert.equal(unauthRead.status, 403);
+    // Wrong bearer capsule read must be rejected with 403
+    const wrongRead = await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/capsule`, {
+      headers: { Authorization: `Bearer ${wrongToken}` },
+    });
+    assert.equal(wrongRead.status, 403);
 
     // Authorized capsule read succeeds
-    const authRead = await fetch(`${baseUrl}/api/v1/vaults/vaultAuth1/capsule`, {
+    const authRead = await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/capsule`, {
       headers: { Authorization: `Bearer ${validToken}` },
     });
     assert.equal(authRead.status, 200);
     const cap = await authRead.json();
     assert.equal(cap.ciphertext, 'opaque');
+  });
+
+  it('advances multi-wave exits across confirmations with cooldown deduplication (F-06)', async () => {
+    mockState.confirmedTxids.clear();
+    mockState.packageBroadcasts.length = 0;
+
+    const token = generateWatchtowerSecret();
+    const vaultId = await deriveVaultIdFromSecret(token);
+    const authHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+    const syncRes = await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/sync`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        network: 'Signet',
+        esploraAddress: 'https://esplora.signet.2nd.dev',
+        triggerLeadBlocks: 144,
+        vtxos: [{ id: 'vtxo_urgent', amountSats: 25000, expiryHeight: 200_100 }],
+        presignedExits: {
+          waves: [
+            {
+              wave: 0,
+              packages: [{ vtxoId: 'vtxo_urgent', exit: { txid: VALID_TXID_WAVE0, txHex: VALID_TX_HEX_WAVE0 } }],
+            },
+            {
+              wave: 1,
+              packages: [{ vtxoId: 'vtxo_urgent', exit: { txid: VALID_TXID_WAVE1, txHex: VALID_TX_HEX_WAVE1 } }],
+            },
+          ],
+        },
+      }),
+    });
+    assert.equal(syncRes.status, 200);
+
+    // 1. First live check broadcasts Wave 0
+    const check1 = await (
+      await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/check`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ dryRun: false }),
+      })
+    ).json();
+    assert.equal(check1.broadcastReport.mode, 'live-broadcast');
+    assert.equal(check1.broadcastReport.currentWaveIndex, 0);
+    assert.equal(mockState.packageBroadcasts.length, 1);
+    assert.deepEqual(mockState.packageBroadcasts[0], [VALID_TX_HEX_WAVE0]);
+
+    // 2. Immediate second check while Wave 0 unconfirmed must skip due to cooldown
+    const check2 = await (
+      await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/check`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ dryRun: false }),
+      })
+    ).json();
+    assert.equal(check2.broadcastReport.outcomes[0].skipped, 'cooldown');
+    assert.equal(mockState.packageBroadcasts.length, 1);
+
+    // 3. Once Wave 0 confirms on-chain, Watchtower advances to Wave 1 and broadcasts it
+    mockState.confirmedTxids.add(VALID_TXID_WAVE0);
+    const check3 = await (
+      await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/check`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ dryRun: false }),
+      })
+    ).json();
+    assert.equal(check3.currentWaveIndex, 1);
+    assert.equal(check3.broadcastReport.currentWaveIndex, 1);
+    assert.equal(mockState.packageBroadcasts.length, 2);
+    assert.deepEqual(mockState.packageBroadcasts[1], [VALID_TX_HEX_WAVE1]);
+
+    // 4. Once Wave 1 confirms, Watchtower reports all-waves-confirmed
+    mockState.confirmedTxids.add(VALID_TXID_WAVE1);
+    const check4 = await (
+      await fetch(`${baseUrl}/api/v1/vaults/${vaultId}/check`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ dryRun: false }),
+      })
+    ).json();
+    assert.equal(check4.currentWaveIndex, 2);
+    assert.equal(check4.broadcastReport.mode, 'all-waves-confirmed');
+  });
+
+  it('enforces maxVaults cap (507) and optional registrationKey (403) (F-08)', async () => {
+    const capDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keel-wt-cap-'));
+    const capServer = createWatchtowerServer({
+      dataDir: capDir,
+      maxVaults: 1,
+      registrationKey: 'secret-operator-invite-key-9999',
+      trustProxy: true,
+      enableBackgroundLoop: false,
+    });
+    await new Promise((resolve) => capServer.listen(0, '127.0.0.1', resolve));
+    const capUrl = `http://127.0.0.1:${capServer.address().port}`;
+
+    try {
+      const t1 = generateWatchtowerSecret();
+      const t2 = generateWatchtowerSecret();
+
+      // Missing registration key -> 403
+      const noReg = await fetch(`${capUrl}/api/v1/vaults/kv_capvault0001/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t1}` },
+        body: JSON.stringify({ vtxos: [] }),
+      });
+      assert.equal(noReg.status, 403);
+
+      // Valid registration key -> 200
+      const okReg = await fetch(`${capUrl}/api/v1/vaults/kv_capvault0001/sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${t1}`,
+          'X-Registration-Key': 'secret-operator-invite-key-9999',
+          'X-Forwarded-For': '203.0.113.10',
+        },
+        body: JSON.stringify({ vtxos: [] }),
+      });
+      assert.equal(okReg.status, 200);
+
+      // Second vault exceeds maxVaults: 1 -> 507
+      const overCap = await fetch(`${capUrl}/api/v1/vaults/kv_capvault0002/sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${t2}`,
+          'X-Registration-Key': 'secret-operator-invite-key-9999',
+          'X-Forwarded-For': '203.0.113.11',
+        },
+        body: JSON.stringify({ vtxos: [] }),
+      });
+      assert.equal(overCap.status, 507);
+    } finally {
+      await new Promise((resolve) => capServer.close(resolve));
+      fs.rmSync(capDir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,8 +1,8 @@
 /**
- * Real Bark WebAssembly Engine (@secondts/bark v0.29.0)
- * Manages WASM initialization, dual Ark + BDK On-Chain L1 Exit Reserve wallets,
- * BIP-321 receive URIs, real payment parsing/sending, delegated auto-refresh,
- * pre-signed P2A CPFP emergency exit packages, and Zero-Trust Watchtower sync.
+ * Real Bark WebAssembly Engine (@secondts/bark v0.29.0) — Hardened for F-02 & F-09
+ * - Single-flight mutex prevents concurrent open()/close() races
+ * - Never retains plaintext mnemonic on the session instance after Wallet.openWithOnchain()
+ * - Awaits stopDaemonWait() before freeing WASM pointers & cleans up partial init on failure
  */
 
 import initBarkWasm, {
@@ -62,90 +62,118 @@ export class RealBarkSession {
     this.onchain = null;
     this.network = 'Signet';
     this.config = null;
-    this.mnemonic = '';
     this.connectedServer = true;
     this.lastSyncAt = null;
+    this._lifecycleQueue = Promise.resolve();
   }
 
-  async open({ network = 'Signet', mnemonic, autoRefreshStrategy = 'delegated', customServer = null, customEsplora = null }) {
-    await ensureWasmInitialized();
-    await this.close();
+  _serialize(fn) {
+    const next = this._lifecycleQueue.then(fn, fn);
+    this._lifecycleQueue = next.catch(() => {});
+    return next;
+  }
 
-    const preset = NETWORK_PRESETS[network] || NETWORK_PRESETS.Signet;
-    this.network = preset.network;
-    this.mnemonic = mnemonic.trim();
-    this.config = {
-      serverAddress: customServer || preset.serverAddress,
-      esploraAddress: customEsplora || preset.esploraAddress,
-      autoRefreshStrategy,
-      daemonSyncIntervalSecs: 15,
-    };
+  open({ network = 'Signet', mnemonic, autoRefreshStrategy = 'delegated', customServer = null, customEsplora = null }) {
+    return this._serialize(async () => {
+      await ensureWasmInitialized();
+      await this._closeUnlocked();
 
-    const dbSlug = network.toLowerCase();
-    // 1. Open real BDK OnchainWallet (dedicated L1 Exit Fee Reserve + boarding source)
-    this.onchain = await OnchainWallet.default({
-      network: this.network,
-      mnemonic: this.mnemonic,
-      config: this.config,
-      dbName: `bark-zl-onchain-${dbSlug}`,
+      const preset = NETWORK_PRESETS[network] || NETWORK_PRESETS.Signet;
+      this.network = preset.network;
+      const seedPhrase = mnemonic.trim();
+      this.config = {
+        serverAddress: customServer || preset.serverAddress,
+        esploraAddress: customEsplora || preset.esploraAddress,
+        autoRefreshStrategy,
+        daemonSyncIntervalSecs: 15,
+      };
+
+      const dbSlug = this.network.toLowerCase();
+      try {
+        // 1. Open real BDK OnchainWallet (dedicated L1 Exit Fee Reserve + boarding source)
+        this.onchain = await OnchainWallet.default({
+          network: this.network,
+          mnemonic: seedPhrase,
+          config: this.config,
+          dbName: `bark-zl-onchain-${dbSlug}`,
+        });
+
+        // 2. Open real Bark Ark Wallet borrowing the shared onchain wallet handle
+        try {
+          this.wallet = await Wallet.openWithOnchain(
+            this.network,
+            seedPhrase,
+            this.config,
+            this.onchain,
+            {
+              indexedDbName: `bark-zl-ark-${dbSlug}`,
+              createIfNotExists: true,
+              createWithoutServer: false,
+              runDaemon: true,
+            }
+          );
+          this.connectedServer = true;
+        } catch (err) {
+          this.wallet = await Wallet.openWithOnchain(
+            this.network,
+            seedPhrase,
+            this.config,
+            this.onchain,
+            {
+              indexedDbName: `bark-zl-ark-${dbSlug}`,
+              createIfNotExists: true,
+              createWithoutServer: true,
+              runDaemon: false,
+            }
+          );
+          this.connectedServer = false;
+          console.warn('Opened Keel wallet in server-offline resilient mode:', err);
+        }
+      } catch (err) {
+        // Clean up partial WASM allocation on failure (F-09)
+        await this._closeUnlocked();
+        throw err;
+      }
+
+      // Best-effort initial sync (non-fatal if offline)
+      await this.sync().catch((e) => console.warn('Initial sync warning:', e));
+      return this.getSnapshot();
     });
-
-    // 2. Open real Bark Ark Wallet borrowing the shared onchain wallet handle
-    try {
-      this.wallet = await Wallet.openWithOnchain(
-        this.network,
-        this.mnemonic,
-        this.config,
-        this.onchain,
-        {
-          indexedDbName: `bark-zl-ark-${dbSlug}`,
-          createIfNotExists: true,
-          createWithoutServer: false,
-          runDaemon: true,
-        }
-      );
-      this.connectedServer = true;
-    } catch (err) {
-      // Zero-loss resilience: even if Ark server is unreachable, open locally so unilateral exits still work!
-      this.wallet = await Wallet.openWithOnchain(
-        this.network,
-        this.mnemonic,
-        this.config,
-        this.onchain,
-        {
-          indexedDbName: `bark-zl-ark-${dbSlug}`,
-          createIfNotExists: true,
-          createWithoutServer: true,
-          runDaemon: false,
-        }
-      );
-      this.connectedServer = false;
-      console.warn('Opened Bark wallet in server-offline resilient mode:', err);
-    }
-
-    // Best-effort initial sync (non-fatal if offline)
-    await this.sync().catch((e) => console.warn('Initial sync warning:', e));
-    return this.getSnapshot();
   }
 
-  async close() {
-    try {
-      if (this.wallet) {
-        this.wallet.stopDaemon();
-        this.wallet.free();
-      }
-    } catch {
-      // ignore
-    }
-    try {
-      if (this.onchain) {
-        this.onchain.free();
-      }
-    } catch {
-      // ignore
-    }
+  async _closeUnlocked() {
+    const w = this.wallet;
+    const oc = this.onchain;
     this.wallet = null;
     this.onchain = null;
+
+    if (w) {
+      try {
+        await w.stopDaemonWait();
+      } catch {
+        try {
+          w.stopDaemon();
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        w.free();
+      } catch {
+        // ignore
+      }
+    }
+    if (oc) {
+      try {
+        oc.free();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  close() {
+    return this._serialize(() => this._closeUnlocked());
   }
 
   async sync() {
@@ -215,7 +243,6 @@ export class RealBarkSession {
     };
   }
 
-  /** Generate a real BIP-321 Unified Payment URI (Ark + optional BOLT11 + Taproot L1) */
   async createUnifiedReceive(amountSats = 0, onchainAddrOverride = null) {
     if (!this.wallet) throw new Error('Wallet not open');
     const l1Addr = onchainAddrOverride || (this.onchain ? await this.onchain.newAddress() : undefined);
@@ -228,7 +255,6 @@ export class RealBarkSession {
     return this.wallet.bip321Uri(opts);
   }
 
-  /** Parse any Ark, Lightning, On-Chain, or BIP-321 destination via Bark WASM */
   async parsePayment(destination) {
     if (!this.wallet) throw new Error('Wallet not open');
     return this.wallet.parsePaymentRequest(destination.trim());
@@ -239,7 +265,6 @@ export class RealBarkSession {
     return this.wallet.estimatePaymentFee({ method, amountSats: Number(amountSats) });
   }
 
-  /** Execute a real payment over Ark, Lightning, or On-Chain */
   async sendPayment({ method, amountSats, comment }) {
     if (!this.wallet) throw new Error('Wallet not open');
     const args = { method, wait: true };
@@ -248,7 +273,6 @@ export class RealBarkSession {
     return this.wallet.sendPayment(args);
   }
 
-  /** Trigger real Bark delegated/maintenance refresh */
   async refreshVtxos(vtxoIds = null) {
     if (!this.wallet) throw new Error('Wallet not open');
     if (vtxoIds && vtxoIds.length > 0) {
@@ -257,22 +281,16 @@ export class RealBarkSession {
     return this.wallet.maintenanceRefresh();
   }
 
-  /** Cooperative offboard to cold storage Taproot address */
   async offboardAllToCold(coldAddress) {
     if (!this.wallet) throw new Error('Wallet not open');
     return this.wallet.offboardAll(coldAddress.trim());
   }
 
-  /** Board sats from on-chain L1 wallet into Ark */
   async boardFromOnchain(amountSats) {
     if (!this.wallet) throw new Error('Wallet not open');
     return this.wallet.boardAmount(Number(amountSats));
   }
 
-  /**
-   * Generate real pre-signed emergency exit packages (P2A CPFP) + read-only remaining exit txs.
-   * Safe to hand to an untrusted Watchtower (zero private keys leave the device).
-   */
   async buildPresignedWatchtowerBundle() {
     if (!this.wallet) throw new Error('Wallet not open');
     const [remaining, vtxos, debugInfo, tipHeight] = await Promise.all([
@@ -287,7 +305,6 @@ export class RealBarkSession {
       presigned = await this.wallet.presignEmergencyExit({}).catch(() => null);
     }
 
-    // Export full serialized VTXOs so the encrypted backup capsule can re-import them offline
     const encodedVtxos = [];
     for (const v of vtxos) {
       try {
@@ -298,7 +315,7 @@ export class RealBarkSession {
     }
 
     return {
-      schema: 'bark.zero-loss.watchtower.v1',
+      schema: 'keel.zero-loss.watchtower.v2',
       generatedAt: new Date().toISOString(),
       network: this.network,
       esploraAddress: this.config.esploraAddress,
@@ -318,7 +335,6 @@ export class RealBarkSession {
     };
   }
 
-  /** Start a real unilateral emergency exit for all VTXOs on-chain */
   async startRealEmergencyExit() {
     if (!this.wallet) throw new Error('Wallet not open');
     await this.wallet.startExitForEntireWallet();

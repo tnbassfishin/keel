@@ -1,7 +1,6 @@
 import QRCode from 'qrcode';
 import {
   RealBarkSession,
-  NETWORK_PRESETS,
   createRealMnemonic,
   isValidRealMnemonic,
 } from './bark-wasm-engine.js';
@@ -21,7 +20,10 @@ import {
   encryptRecoveryCapsule,
   decryptRecoveryCapsule,
   scanDestinationSafety,
-  deriveWatchtowerAuthToken,
+  deriveVaultIdFromSecret,
+  generateSessionAesKey,
+  parseStrictSatoshis,
+  isValidOnchainAddressForNetwork,
   escapeHtml,
   formatAmount,
 } from './zero-loss-engine.js';
@@ -36,12 +38,13 @@ const appState = {
   theme: localStorage.getItem('bark_theme') || 'light',
   unit: 'sats',
   unlocked: false,
-  mnemonic: '',
   network: 'Signet',
   seedVerified: false,
   capsuleExported: false,
   snapshot: null,
   selectedVtxoId: null,
+  watchtowerVaultId: '',
+  sessionAesKey: null, // non-extractable WebCrypto key for encrypted local exit snapshots (F-02)
   watchtowerStatus: {
     mode: 'local', // 'local' | 'remote' | 'remote-error'
     online: false,
@@ -53,9 +56,8 @@ const appState = {
     lastSyncedAt: null,
   },
   lastReceiveData: null,
-  parsedSendRequest: null,
-  parsedSendOption: null,
-  estimatedSendFee: null,
+  verifiedSendIntent: null, // frozen snapshot of validated send tuple (F-03)
+  pendingColdOffboardAddr: '',
   settings: {
     homoglyphGuard: true,
     undoBuffer: true,
@@ -72,16 +74,59 @@ let parseDebounce = null;
 let recvDebounce = null;
 let autoSyncTimer = null;
 let idleLockTimer = null;
+let sendEvalSeq = 0; // monotonic sequence ID to eliminate async parse races (F-03)
+let transientSeedWords = null; // only populated while Seed Checkup modal is open, wiped on close (F-02)
+const pendingUndoTimers = new Set();
+
+function cancelAllPendingUndoTimers() {
+  for (const t of pendingUndoTimers) {
+    clearTimeout(t);
+  }
+  pendingUndoTimers.clear();
+}
+
+function clearTransientSeedModal() {
+  transientSeedWords = null;
+  const grid = document.getElementById('seed-grid');
+  const quiz = document.getElementById('seed-quiz-area');
+  const passEl = document.getElementById('seed-unlock-pass');
+  if (grid) {
+    grid.innerHTML = '';
+    grid.style.display = 'none';
+    grid.classList.add('blurred');
+  }
+  if (quiz) {
+    quiz.innerHTML = '';
+    quiz.style.display = 'none';
+  }
+  if (passEl) passEl.value = '';
+  const actionsRow = document.getElementById('seed-actions-row');
+  if (actionsRow) actionsRow.style.display = 'none';
+  const unlockRow = document.getElementById('seed-unlock-row');
+  if (unlockRow) unlockRow.style.display = 'flex';
+  const errEl = document.getElementById('seed-unlock-error');
+  if (errEl) errEl.textContent = '';
+}
+
+async function lockAndClearSession() {
+  cancelAllPendingUndoTimers();
+  clearTransientSeedModal();
+  clearInterval(autoSyncTimer);
+  clearTimeout(idleLockTimer);
+  appState.unlocked = false;
+  appState.sessionAesKey = null;
+  appState.watchtowerVaultId = '';
+  appState.verifiedSendIntent = null;
+  watchtower.setAuthToken('');
+  await session.close();
+  location.reload();
+}
 
 function resetIdleAutoLock() {
   clearTimeout(idleLockTimer);
   if (!appState.unlocked) return;
-  idleLockTimer = setTimeout(async () => {
-    if (!appState.unlocked) return;
-    await session.close();
-    appState.unlocked = false;
-    appState.mnemonic = '';
-    location.reload();
+  idleLockTimer = setTimeout(() => {
+    if (appState.unlocked) lockAndClearSession();
   }, AUTO_LOCK_IDLE_MS);
 }
 
@@ -124,6 +169,13 @@ function openModal(id) {
 }
 function closeModal(id) {
   document.getElementById(id).classList.remove('open');
+  if (id === 'modal-seed') clearTransientSeedModal();
+  if (id === 'modal-capsule') {
+    const vp = document.getElementById('capsule-vault-pass');
+    const cp = document.getElementById('capsule-passphrase');
+    if (vp) vp.value = '';
+    if (cp) cp.value = '';
+  }
 }
 
 function downloadJsonFile(filename, dataObj) {
@@ -148,7 +200,7 @@ function computeZeroLossScore() {
     true, // Delegated auto-refresh active in Bark config
     (appState.watchtowerStatus.online || appState.watchtowerStatus.localGuardReady) && reserveOk,
     appState.seedVerified,
-    Boolean(appState.settings.coldAddress && appState.settings.coldAddress.length > 20),
+    isValidOnchainAddressForNetwork(appState.settings.coldAddress, appState.network),
     appState.settings.homoglyphGuard && appState.settings.undoBuffer,
   ];
   return {
@@ -274,7 +326,7 @@ function renderAll() {
   // Home Hero
   document.getElementById('hero-balance').textContent = formatAmount(combinedSats, appState.unit);
   document.getElementById('hero-fiat-equiv').textContent =
-    appState.unit === 'usd' ? formatAmount(combinedSats, 'sats') : `${formatAmount(combinedSats, 'usd')} USD`;
+    appState.unit === 'usd' ? formatAmount(combinedSats, 'sats') : `${formatAmount(combinedSats, 'usd')} USD est.`;
   document.getElementById('hero-breakdown').textContent =
     `${arkSpendable.toLocaleString('en-US')} Ark spendable · ${onchainBal.toLocaleString('en-US')} L1 Exit Reserve`;
 
@@ -300,10 +352,9 @@ function renderAll() {
   document.getElementById('home-shield-meta').textContent = appState.watchtowerStatus.online
     ? `Delegated auto-refresh active · 24/7 Watchtower armed (${appState.watchtowerStatus.armedVtxos} VTXO${appState.watchtowerStatus.armedVtxos === 1 ? '' : 's'})`
     : appState.watchtowerStatus.localGuardReady
-      ? `Delegated auto-refresh active · Local pre-signed exit kit cached · Optional 24/7 Watchtower available`
+      ? 'Delegated auto-refresh active · Local encrypted exit kit cached · Optional 24/7 Watchtower available'
       : 'Delegated auto-refresh active · Syncing local exit kit...';
 
-  // Sync timestamp
   document.getElementById('last-sync-label').textContent = snap.lastSyncAt
     ? `Synced ${new Date(snap.lastSyncAt).toLocaleTimeString()}`
     : 'Synced';
@@ -387,8 +438,8 @@ function renderAll() {
   document.getElementById('watchtower-armed-meta').textContent = wt.online
     ? `24/7 Armed: ${wt.armedVtxos} VTXO(s) · ${wt.presignedWaves} wave(s)`
     : wt.mode === 'remote-error'
-      ? `Local IndexedDB snapshot cached (${wt.localVtxosCached} VTXO) · Check remote URL`
-      : `Local IndexedDB snapshot cached (${wt.localVtxosCached} VTXO)`;
+      ? `Encrypted IndexedDB snapshot (${wt.localVtxosCached} VTXO) · Check remote URL`
+      : `Encrypted IndexedDB snapshot (${wt.localVtxosCached} VTXO)`;
   const inlineWtInput = document.getElementById('inline-watchtower-url');
   if (inlineWtInput && document.activeElement !== inlineWtInput) {
     inlineWtInput.value = appState.settings.watchtowerUrl || '';
@@ -406,13 +457,17 @@ function renderAll() {
   pillBackup.className = `pill-status ${appState.seedVerified ? 'ok' : 'warn'}`;
 
   // 4. Cold Sweep & Guardrails
-  document.getElementById('input-cold-addr').value = appState.settings.coldAddress;
+  const coldInput = document.getElementById('input-cold-addr');
+  if (document.activeElement !== coldInput) coldInput.value = appState.settings.coldAddress;
   document.getElementById('input-hot-cap').value = appState.settings.hotCapSat;
   document.getElementById('toggle-homoglyph').checked = appState.settings.homoglyphGuard;
   document.getElementById('toggle-undo-buffer').checked = appState.settings.undoBuffer;
   document.getElementById('input-cooloff-sats').value = appState.settings.cooloffThresholdSat;
   document.getElementById('pill-send-guard').textContent =
     appState.settings.homoglyphGuard && appState.settings.undoBuffer ? 'Active' : 'Partial';
+  const coldValid = isValidOnchainAddressForNetwork(appState.settings.coldAddress, appState.network);
+  document.getElementById('pill-cold-sweep').textContent = coldValid ? 'Armed' : 'Set Address';
+  document.getElementById('pill-cold-sweep').className = `pill-status ${coldValid ? 'ok' : 'warn'}`;
 
   // 5. Network / Settings View
   document.getElementById('mode-pill').textContent = `Live ${snap.network} WASM`;
@@ -421,7 +476,8 @@ function renderAll() {
   document.getElementById('settings-ark-addr').textContent = snap.arkAddress || '—';
   document.getElementById('settings-l1-addr').textContent = snap.onchainAddress || '—';
   document.getElementById('settings-mailbox').textContent = snap.debugInfo?.mailboxId || '—';
-  document.getElementById('input-watchtower-url').value = appState.settings.watchtowerUrl;
+  const wtSettingsInput = document.getElementById('input-watchtower-url');
+  if (document.activeElement !== wtSettingsInput) wtSettingsInput.value = appState.settings.watchtowerUrl;
 
   renderCoins();
 }
@@ -525,26 +581,22 @@ function openReceiptModal(movId) {
   openModal('modal-receipt');
 }
 
-/** Sync local IndexedDB Exit Guardian + optional 24/7 Remote Watchtower */
+/** Sync encrypted local Exit Guardian + optional 24/7 Remote Watchtower (F-01, F-02) */
 async function syncWatchtower(encryptedCapsule = null) {
   if (!appState.snapshot) return;
   let bundle = null;
   try {
     bundle = await session.buildPresignedWatchtowerBundle();
-    await saveLocalExitSnapshot(bundle);
+    await saveLocalExitSnapshot(bundle, appState.sessionAesKey);
     appState.watchtowerStatus.localGuardReady = true;
     appState.watchtowerStatus.localVtxosCached = bundle.vtxos?.length || 0;
   } catch (err) {
-    console.warn('Local exit snapshot warning:', err);
+    console.warn('Local encrypted exit snapshot warning:', err);
   }
 
   const targetUrl = (appState.settings.watchtowerUrl || '').trim();
-  if (!targetUrl) {
-    appState.watchtowerStatus = {
-      ...appState.watchtowerStatus,
-      mode: 'local',
-      online: false,
-    };
+  if (!targetUrl || !appState.watchtowerVaultId) {
+    appState.watchtowerStatus = { ...appState.watchtowerStatus, mode: 'local', online: false };
     renderAll();
     return;
   }
@@ -553,7 +605,7 @@ async function syncWatchtower(encryptedCapsule = null) {
     watchtower.setBaseUrl(targetUrl);
     await watchtower.health();
     if (!bundle) bundle = await session.buildPresignedWatchtowerBundle();
-    const res = await watchtower.syncVault(bundle.fingerprint, {
+    const res = await watchtower.syncVault(appState.watchtowerVaultId, {
       network: bundle.network,
       esploraAddress: bundle.esploraAddress,
       mailboxId: bundle.mailboxId,
@@ -592,28 +644,27 @@ async function refreshSnapshotAndWatchtower() {
   await syncWatchtower();
 }
 
-/** Open real wallet after Create / Unlock / Restore */
-async function openLiveSession({ mnemonic, network, seedVerified = false, capsuleExported = false, settings = {} }) {
+/** Open real wallet after Create / Unlock / Restore — discards mnemonic immediately after open (F-02) */
+async function openLiveSession({ mnemonic, watchtowerSecret, network, seedVerified = false, capsuleExported = false, settings = {} }) {
   const gateStatus = document.getElementById('gate-status');
   gateStatus.textContent = `Initializing @secondts/bark WebAssembly on ${network}...`;
 
-  appState.mnemonic = mnemonic;
   appState.network = network;
   appState.seedVerified = seedVerified;
   appState.capsuleExported = capsuleExported;
   appState.settings = { ...appState.settings, ...settings };
+  appState.sessionAesKey = await generateSessionAesKey();
+
+  // F-01: Use secret 256-bit random token & unguessable vaultId (never public fingerprint/xpub)
   watchtower.setBaseUrl(appState.settings.watchtowerUrl);
+  watchtower.setAuthToken(watchtowerSecret);
+  appState.watchtowerVaultId = await deriveVaultIdFromSecret(watchtowerSecret);
 
   appState.snapshot = await session.open({
     network,
     mnemonic,
     autoRefreshStrategy: 'delegated',
   });
-  const wtToken = await deriveWatchtowerAuthToken(
-    appState.snapshot?.fingerprint,
-    appState.snapshot?.debugInfo?.vtxoXpub
-  );
-  watchtower.setAuthToken(wtToken);
 
   appState.unlocked = true;
   resetIdleAutoLock();
@@ -637,13 +688,19 @@ async function openLiveSession({ mnemonic, network, seedVerified = false, capsul
   showToast(`Keel connected live on Bitcoin ${network}!`);
 }
 
-/** Real BIP-321 Scannable QR Receive */
+/** Real BIP-321 Scannable QR Receive (strict satoshi parsing — F-05) */
 async function refreshReceiveQr() {
   const qrBox = document.getElementById('recv-qr-svg');
   const uriEl = document.getElementById('recv-uri-text');
-  const amountSat = parseInt(document.getElementById('recv-amount').value, 10) || 0;
-  qrBox.innerHTML = '<span style="font-size:12px;color:#5f5950;">Generating real BIP-321 URI...</span>';
+  const rawAmt = document.getElementById('recv-amount').value;
+  const amountSat = parseStrictSatoshis(rawAmt, { allowZero: true });
+  if (amountSat === null) {
+    uriEl.textContent = '';
+    qrBox.innerHTML = '<span style="font-size:12px;color:#b91c1c;padding:8px;text-align:center;">Enter a valid whole satoshi integer.</span>';
+    return;
+  }
 
+  qrBox.innerHTML = '<span style="font-size:12px;color:#5f5950;">Generating real BIP-321 URI...</span>';
   try {
     const data = await session.createUnifiedReceive(amountSat);
     appState.lastReceiveData = data;
@@ -661,28 +718,32 @@ async function refreshReceiveQr() {
   }
 }
 
-/** Real Send evaluation: Homoglyph Shield -> Bark WASM parsePaymentRequest -> estimatePaymentFee */
+/**
+ * Real Send evaluation (Hardened for F-03 & F-05):
+ * - Monotonic sendEvalSeq discards stale async results
+ * - Strict integer satoshi parsing (rejects "1e6", decimals, >21M BTC)
+ * - Freezes immutable verifiedSendIntent tuple used by executeSendPayment()
+ */
 async function evaluateSendForm() {
+  const mySeq = ++sendEvalSeq;
   const dest = document.getElementById('send-dest').value;
   const amtInput = document.getElementById('send-amount');
   const fb = document.getElementById('send-safety-feedback');
   const btn = document.getElementById('btn-confirm-send');
   const btnLabel = document.getElementById('send-btn-label');
 
-  appState.parsedSendRequest = null;
-  appState.parsedSendOption = null;
-  appState.estimatedSendFee = null;
+  appState.verifiedSendIntent = null;
+  btn.disabled = true;
 
   if (!dest.trim()) {
     fb.innerHTML = '';
     document.getElementById('send-rail-label').textContent = 'Waiting for address';
     document.getElementById('send-fee-label').textContent = '—';
-    btn.disabled = true;
     btnLabel.textContent = 'Enter destination & amount';
     return;
   }
 
-  // 1. Run Homoglyph & Invisible Character Spoof Shield FIRST
+  // 1. Homoglyph & invisible character shield FIRST
   const safety = scanDestinationSafety(dest);
   if (!safety.safe && appState.settings.homoglyphGuard) {
     fb.innerHTML = safety.warnings
@@ -690,42 +751,49 @@ async function evaluateSendForm() {
       .join('');
     document.getElementById('send-rail-label').textContent = 'Blocked';
     document.getElementById('send-fee-label').textContent = '—';
-    btn.disabled = true;
     btnLabel.textContent = 'Blocked by Spoof Shield';
     return;
   }
 
-  // 2. Parse with real Bark WASM `parsePaymentRequest`
+  // 2. Parse via Bark WASM
   try {
     const parsed = await session.parsePayment(dest);
-    appState.parsedSendRequest = parsed;
-    const option = parsed.defaultOption || parsed.options?.find((o) => !o.errors || o.errors.length === 0) || parsed.options?.[0];
-    appState.parsedSendOption = option;
+    if (mySeq !== sendEvalSeq) return; // drop stale async resolution (F-03)
 
-    if (parsed.amountSats && !amtInput.value) {
+    const option = parsed.defaultOption || parsed.options?.find((o) => !o.errors || o.errors.length === 0) || parsed.options?.[0];
+    if (parsed.amountSats && !amtInput.value.trim()) {
       amtInput.value = String(parsed.amountSats);
     }
 
-    const amountSat = parseInt(amtInput.value, 10) || parsed.amountSats || 0;
+    const rawAmtStr = amtInput.value.trim();
+    const parsedInputAmt = rawAmtStr ? parseStrictSatoshis(rawAmtStr) : parsed.amountSats || null;
     const methodType = option?.method?.type || 'unknown';
     document.getElementById('send-rail-label').textContent = methodType.toUpperCase();
 
     if (!option || (option.errors && option.errors.length > 0)) {
       const errText = option?.errors?.map((e) => e.type || JSON.stringify(e)).join(', ') || 'No payable method found';
-      fb.innerHTML = `<div class="callout warn"><strong>Bark Payment Check</strong><span>${escapeHtml(errText)}</span></div>`;
-      btn.disabled = true;
+      fb.innerHTML = `<div class="callout warn"><strong>Payment Check</strong><span>${escapeHtml(errText)}</span></div>`;
       btnLabel.textContent = 'Destination not payable on this network';
+      return;
+    }
+
+    if (rawAmtStr && parsedInputAmt === null) {
+      fb.innerHTML = `<div class="callout danger"><strong>Invalid Satoshi Amount</strong><span>Enter a positive whole integer (no decimals or scientific notation).</span></div>`;
+      btnLabel.textContent = 'Invalid amount';
       return;
     }
 
     fb.innerHTML = `<div class="callout safe"><strong>Verified by Spoof Shield &amp; Bark WASM</strong><span>Valid ${escapeHtml(methodType.toUpperCase())} destination on ${escapeHtml(appState.network)}.</span></div>`;
 
-    if (amountSat > 0) {
+    let estFee = 0;
+    if (parsedInputAmt && parsedInputAmt > 0) {
       try {
-        const feeEst = await session.estimateFee(option.method, amountSat);
-        appState.estimatedSendFee = feeEst;
-        document.getElementById('send-fee-label').textContent = `${(feeEst.feeSats || 0).toLocaleString('en-US')} sats`;
+        const feeEst = await session.estimateFee(option.method, parsedInputAmt);
+        if (mySeq !== sendEvalSeq) return; // drop stale async resolution (F-03)
+        estFee = feeEst.feeSats || 0;
+        document.getElementById('send-fee-label').textContent = `${estFee.toLocaleString('en-US')} sats`;
       } catch {
+        if (mySeq !== sendEvalSeq) return;
         document.getElementById('send-fee-label').textContent = methodType === 'ark' ? '0 sats' : 'Calculated on send';
       }
     } else {
@@ -733,35 +801,49 @@ async function evaluateSendForm() {
     }
 
     const spendable = appState.snapshot?.balanceSummary?.spendableSats || 0;
-    const estFee = appState.estimatedSendFee?.feeSats || 0;
-    const insufficient = amountSat > 0 && amountSat + estFee > spendable;
+    const insufficient = Boolean(parsedInputAmt && parsedInputAmt + estFee > spendable);
     if (insufficient) {
       fb.innerHTML += `<div class="callout danger" style="margin-top:6px;"><strong>Insufficient Spendable Ark Balance</strong><span>Available: ${spendable.toLocaleString('en-US')} sats (your BDK L1 Exit Reserve stays protected).</span></div>`;
     }
 
-    const canSend = amountSat > 0 && !insufficient;
-    btn.disabled = !canSend;
-    const needsHold = canSend && amountSat >= appState.settings.cooloffThresholdSat;
+    const canSend = Boolean(parsedInputAmt && parsedInputAmt > 0 && !insufficient);
+    if (!canSend) {
+      btnLabel.textContent = 'Enter valid amount';
+      return;
+    }
+
+    const needsHold = parsedInputAmt >= appState.settings.cooloffThresholdSat;
+    // Freeze exact validated intent so click-time DOM edits cannot bypass guardrails (F-03)
+    appState.verifiedSendIntent = Object.freeze({
+      destination: dest.trim(),
+      method: option.method,
+      methodType,
+      amountSat: parsedInputAmt,
+      feeSat: estFee,
+      needsHold,
+    });
+
+    btn.disabled = false;
     btn.dataset.needsHold = needsHold ? '1' : '0';
-    btnLabel.textContent = !canSend
-      ? 'Enter valid amount'
-      : needsHold
-        ? `Hold to Confirm Large Send (${amountSat.toLocaleString('en-US')} sats)`
-        : `Send ${amountSat.toLocaleString('en-US')} sats via ${methodType.toUpperCase()}`;
+    btnLabel.textContent = needsHold
+      ? `Hold to Confirm Large Send (${parsedInputAmt.toLocaleString('en-US')} sats)`
+      : `Send ${parsedInputAmt.toLocaleString('en-US')} sats via ${methodType.toUpperCase()}`;
   } catch (err) {
+    if (mySeq !== sendEvalSeq) return;
     fb.innerHTML = `<div class="callout warn"><strong>Unrecognized Payment Request</strong><span>${escapeHtml(err.message || 'Paste a valid Signet/Mainnet Ark, Lightning, or Bitcoin address.')}</span></div>`;
     document.getElementById('send-rail-label').textContent = 'Invalid';
     document.getElementById('send-fee-label').textContent = '—';
-    btn.disabled = true;
     btnLabel.textContent = 'Enter valid destination';
   }
 }
 
 function executeSendPayment() {
-  const option = appState.parsedSendOption;
-  const amountSat = parseInt(document.getElementById('send-amount').value, 10) || appState.parsedSendRequest?.amountSats || 0;
+  const intent = appState.verifiedSendIntent;
+  if (!intent || intent.amountSat <= 0) return;
+
   const comment = document.getElementById('send-note').value.trim();
-  if (!option || amountSat <= 0) return;
+  appState.verifiedSendIntent = null;
+  document.getElementById('btn-confirm-send').disabled = true;
 
   closeModal('modal-send');
   document.getElementById('send-dest').value = '';
@@ -770,22 +852,28 @@ function executeSendPayment() {
   document.getElementById('send-hold-progress').style.width = '0%';
 
   const broadcastNow = async () => {
+    if (!appState.unlocked) return;
     try {
-      showToast(`Broadcasting ${amountSat.toLocaleString('en-US')} sats via Bark WASM...`);
-      await session.sendPayment({ method: option.method, amountSats: amountSat, comment });
+      showToast(`Broadcasting ${intent.amountSat.toLocaleString('en-US')} sats via ${intent.methodType.toUpperCase()}...`);
+      await session.sendPayment({ method: intent.method, amountSats: intent.amountSat, comment });
       await refreshSnapshotAndWatchtower();
-      showToast(`Sent ${amountSat.toLocaleString('en-US')} sats cleanly!`);
+      showToast(`Sent ${intent.amountSat.toLocaleString('en-US')} sats cleanly!`);
     } catch (err) {
       showToast(`Payment error: ${err.message}`);
     }
   };
 
   if (appState.settings.undoBuffer) {
-    const timer = setTimeout(broadcastNow, 5000);
-    showToast(`Sending ${amountSat.toLocaleString('en-US')} sats in 5s...`, {
+    const timer = setTimeout(() => {
+      pendingUndoTimers.delete(timer);
+      broadcastNow();
+    }, 5000);
+    pendingUndoTimers.add(timer);
+    showToast(`Sending ${intent.amountSat.toLocaleString('en-US')} sats in 5s...`, {
       durationMs: 5000,
       undoAction: () => {
         clearTimeout(timer);
+        pendingUndoTimers.delete(timer);
         showToast('Payment recalled before broadcast! Zero sats left your wallet.');
       },
     });
@@ -794,20 +882,24 @@ function executeSendPayment() {
   }
 }
 
-/** Seed Checkup */
-function renderSeedModal() {
-  const words = appState.mnemonic.split(/\s+/).filter(Boolean);
+/** Seed Checkup — decrypts phrase strictly on demand inside modal (F-02) */
+function renderDecryptedSeed(words) {
+  transientSeedWords = words;
+  document.getElementById('seed-unlock-row').style.display = 'none';
+  document.getElementById('seed-unlock-error').textContent = '';
   const grid = document.getElementById('seed-grid');
+  grid.style.display = 'grid';
   grid.classList.add('blurred');
-  document.getElementById('btn-toggle-seed').textContent = 'Reveal Words';
-  document.getElementById('seed-quiz-area').style.display = 'none';
   grid.innerHTML = words
     .map((w, i) => `<div class="seed-word"><span class="seed-idx">${i + 1}.</span><span class="seed-text">${escapeHtml(w)}</span></div>`)
     .join('');
+  document.getElementById('seed-actions-row').style.display = 'flex';
+  document.getElementById('btn-toggle-seed').textContent = 'Reveal Words';
 }
 
 function startSeedQuiz() {
-  const words = appState.mnemonic.split(/\s+/).filter(Boolean);
+  if (!transientSeedWords || transientSeedWords.length < 12) return;
+  const words = transientSeedWords;
   const quizArea = document.getElementById('seed-quiz-area');
   const indices = [2, 6, 10];
   quizArea.style.display = 'flex';
@@ -876,9 +968,9 @@ function bindEvents() {
     try {
       status.textContent = 'Generating real BIP-39 seed via Bark WebAssembly...';
       const mnemonic = await createRealMnemonic();
-      await saveEncryptedVault({ mnemonic, network, passphrase: pass, settings: appState.settings });
+      const watchtowerSecret = await saveEncryptedVault({ mnemonic, network, passphrase: pass, settings: appState.settings });
       passEl.value = '';
-      await openLiveSession({ mnemonic, network });
+      await openLiveSession({ mnemonic, watchtowerSecret, network });
     } catch (err) {
       status.textContent = `Could not create wallet: ${err.message}`;
     } finally {
@@ -905,7 +997,7 @@ function bindEvents() {
     }
   });
 
-  // Restore from 12-word phrase or .barkvault encrypted capsule
+  // Restore from 12-word phrase or .keelvault / .barkvault encrypted capsule
   document.getElementById('btn-restore-vault').addEventListener('click', async () => {
     const network = document.getElementById('restore-network').value;
     const fileInput = document.getElementById('restore-capsule-file');
@@ -923,22 +1015,36 @@ function bindEvents() {
     try {
       let mnemonic = mnemEl.value.trim();
       let restoredNetwork = network;
+      let restoredWtSecret = null;
 
       if (fileInput.files && fileInput.files[0]) {
-        status.textContent = 'Decrypting .barkvault AES-256-GCM capsule...';
+        status.textContent = 'Decrypting AES-256-GCM capsule...';
         const raw = await fileInput.files[0].text();
         const decrypted = await decryptRecoveryCapsule(JSON.parse(raw), pass);
         mnemonic = Array.isArray(decrypted.mnemonic) ? decrypted.mnemonic.join(' ') : decrypted.mnemonic;
         if (decrypted.network) restoredNetwork = decrypted.network;
+        if (decrypted.watchtowerSecret) restoredWtSecret = decrypted.watchtowerSecret;
+      }
+
+      const minLen = restoredNetwork === 'Bitcoin' ? 10 : 6;
+      if (pass.length < minLen) {
+        throw new Error(`Mainnet vaults require at least ${minLen} characters.`);
       }
 
       const valid = await isValidRealMnemonic(mnemonic);
       if (!valid) throw new Error('Invalid BIP-39 recovery phrase.');
 
-      await saveEncryptedVault({ mnemonic, network: restoredNetwork, passphrase: pass, seedVerified: true, settings: appState.settings });
+      const watchtowerSecret = await saveEncryptedVault({
+        mnemonic,
+        network: restoredNetwork,
+        passphrase: pass,
+        watchtowerSecret: restoredWtSecret,
+        seedVerified: true,
+        settings: appState.settings,
+      });
       passEl.value = '';
       mnemEl.value = '';
-      await openLiveSession({ mnemonic, network: restoredNetwork, seedVerified: true });
+      await openLiveSession({ mnemonic, watchtowerSecret, network: restoredNetwork, seedVerified: true });
     } catch (err) {
       status.textContent = `Restore failed: ${err.message}`;
     } finally {
@@ -980,13 +1086,13 @@ function bindEvents() {
   document.querySelectorAll('.modal-backdrop').forEach((backdrop) => {
     if (backdrop.id === 'vault-gate') return;
     backdrop.addEventListener('click', (e) => {
-      if (e.target === backdrop) backdrop.classList.remove('open');
+      if (e.target === backdrop) closeModal(backdrop.id);
     });
   });
 
   // Sync & Faucet Copy
   document.getElementById('btn-sync-now').addEventListener('click', async () => {
-    showToast('Syncing Bark Ark server & Esplora...');
+    showToast('Syncing Ark server & Esplora...');
     try {
       await refreshSnapshotAndWatchtower();
       showToast('Wallet synced with live chain tip!');
@@ -997,20 +1103,22 @@ function bindEvents() {
   document.getElementById('btn-copy-faucet-addr').addEventListener('click', async () => {
     const addr = appState.snapshot?.arkAddress || '';
     await navigator.clipboard?.writeText(addr).catch(() => {});
-    showToast('Copied real Signet Ark address! Paste it into Second\'s faucet.');
+    showToast("Copied real Signet Ark address! Paste it into Second's faucet.");
   });
 
-  // Send Modal
+  // Send Modal — synchronously invalidates verified intent on ANY input change (F-03)
   document.getElementById('btn-open-send').addEventListener('click', () => {
     openModal('modal-send');
     evaluateSendForm();
   });
-  const debouncedEval = () => {
+  const invalidateAndDebounceSend = () => {
+    appState.verifiedSendIntent = null;
+    document.getElementById('btn-confirm-send').disabled = true;
     clearTimeout(parseDebounce);
     parseDebounce = setTimeout(evaluateSendForm, 180);
   };
-  document.getElementById('send-dest').addEventListener('input', debouncedEval);
-  document.getElementById('send-amount').addEventListener('input', debouncedEval);
+  document.getElementById('send-dest').addEventListener('input', invalidateAndDebounceSend);
+  document.getElementById('send-amount').addEventListener('input', invalidateAndDebounceSend);
   document.querySelectorAll('[data-preset]').forEach((chip) => {
     chip.addEventListener('click', () => {
       const destEl = document.getElementById('send-dest');
@@ -1030,8 +1138,8 @@ function bindEvents() {
   const sendBtn = document.getElementById('btn-confirm-send');
   const progressBar = document.getElementById('send-hold-progress');
   const startHold = () => {
-    if (sendBtn.disabled) return;
-    if (sendBtn.dataset.needsHold !== '1') {
+    if (sendBtn.disabled || !appState.verifiedSendIntent) return;
+    if (!appState.verifiedSendIntent.needsHold) {
       executeSendPayment();
       return;
     }
@@ -1140,31 +1248,30 @@ function bindEvents() {
     if (appState.watchtowerStatus.online) {
       showToast(`24/7 Watchtower synced (${appState.watchtowerStatus.armedVtxos} VTXO(s) armed).`);
     } else if (appState.watchtowerStatus.localGuardReady) {
-      showToast(`Local Exit Guardian updated (${appState.watchtowerStatus.localVtxosCached} VTXO(s) cached in IndexedDB).`);
+      showToast(`Local Encrypted Exit Guardian updated (${appState.watchtowerStatus.localVtxosCached} VTXO(s)).`);
     } else {
       showToast('Could not sync exit guardian yet—try syncing wallet first.');
     }
   });
 
   document.getElementById('btn-test-watchtower').addEventListener('click', async () => {
-    if (!appState.snapshot?.fingerprint) return;
-    if (appState.watchtowerStatus.online) {
+    if (!appState.snapshot) return;
+    if (appState.watchtowerStatus.online && appState.watchtowerVaultId) {
       try {
-        const rep = await watchtower.checkVault(appState.snapshot.fingerprint, { dryRun: true, forceSimulateTrigger: true });
+        const rep = await watchtower.checkVault(appState.watchtowerVaultId, { dryRun: true, forceSimulateTrigger: true });
         showToast(`24/7 Watchtower verified live Esplora tip #${rep.currentTip.toLocaleString('en-US')} (${rep.monitoredVtxoCount} VTXO(s) guarded).`);
       } catch (err) {
         showToast(`Watchtower check failed: ${err.message}`);
       }
       return;
     }
-    // Local Browser Guardian verification (direct Esplora tip check + IndexedDB exit snapshot check)
     try {
-      const localSnap = await getLocalExitSnapshot();
+      const localSnap = await getLocalExitSnapshot(appState.sessionAesKey);
       const base = appState.snapshot.preset.esploraAddress.replace(/\/+$/, '');
       const res = await fetch(`${base}/blocks/tip/height`);
       const tip = res.ok ? Number((await res.text()).trim()) : appState.snapshot.tipHeight;
       showToast(
-        `Local Guardian verified! Live ${appState.network} tip #${tip.toLocaleString('en-US')} · ${localSnap?.vtxos?.length || 0} VTXO exit kit cached locally.`
+        `Local Guardian verified! Live ${appState.network} tip #${tip.toLocaleString('en-US')} · ${localSnap?.vtxos?.length || 0} VTXO exit kit encrypted locally.`
       );
     } catch (err) {
       showToast(`Local check note: ${err.message}`);
@@ -1200,13 +1307,24 @@ function bindEvents() {
     }
   });
 
-  // Cold Storage Offboard
-  document.getElementById('btn-sweep-now').addEventListener('click', async () => {
+  // Guarded Cold Storage Offboard (F-05)
+  document.getElementById('btn-sweep-now').addEventListener('click', () => {
     const addr = document.getElementById('input-cold-addr').value.trim();
-    if (!addr) {
-      showToast('Enter your cold storage Taproot address first.');
+    if (!isValidOnchainAddressForNetwork(addr, appState.network)) {
+      showToast(`Enter a valid ${appState.network} on-chain address (${appState.network === 'Bitcoin' ? 'bc1...' : 'tb1...'}) first.`);
       return;
     }
+    appState.pendingColdOffboardAddr = addr;
+    document.getElementById('cold-confirm-net').textContent = appState.network;
+    document.getElementById('cold-confirm-addr').textContent = addr;
+    openModal('modal-cold-confirm');
+  });
+
+  document.getElementById('btn-confirm-cold-offboard').addEventListener('click', async () => {
+    const addr = appState.pendingColdOffboardAddr;
+    appState.pendingColdOffboardAddr = '';
+    closeModal('modal-cold-confirm');
+    if (!addr) return;
     try {
       const res = await session.offboardAllToCold(addr);
       await refreshSnapshotAndWatchtower();
@@ -1216,10 +1334,23 @@ function bindEvents() {
     }
   });
 
-  // Seed & Capsule modals
+  // Seed Checkup Modal (On-demand decrypt — F-02)
   document.getElementById('btn-open-seed').addEventListener('click', () => {
-    renderSeedModal();
+    clearTransientSeedModal();
     openModal('modal-seed');
+  });
+  document.getElementById('btn-decrypt-seed').addEventListener('click', async () => {
+    const passEl = document.getElementById('seed-unlock-pass');
+    const errEl = document.getElementById('seed-unlock-error');
+    const pass = passEl.value;
+    errEl.textContent = '';
+    try {
+      const unlocked = await unlockEncryptedVault(pass);
+      passEl.value = '';
+      renderDecryptedSeed(unlocked.mnemonic.split(/\s+/).filter(Boolean));
+    } catch (err) {
+      errEl.textContent = err.message;
+    }
   });
   document.getElementById('btn-toggle-seed').addEventListener('click', () => {
     const blurred = document.getElementById('seed-grid').classList.toggle('blurred');
@@ -1227,48 +1358,54 @@ function bindEvents() {
   });
   document.getElementById('btn-start-quiz').addEventListener('click', startSeedQuiz);
 
+  // Encrypted Capsule Modal (On-demand decrypt — F-02, 600k + AAD — F-04)
   document.getElementById('btn-open-capsule').addEventListener('click', () => {
     document.getElementById('capsule-feedback').innerHTML = '';
     openModal('modal-capsule');
   });
   document.getElementById('btn-generate-capsule').addEventListener('click', async () => {
-      const passEl = document.getElementById('capsule-passphrase');
-      const pass = passEl.value;
-      const fb = document.getElementById('capsule-feedback');
-      try {
-        const bundle = await session.buildPresignedWatchtowerBundle();
-        const payload = {
-          mnemonic: appState.mnemonic,
-          network: appState.network,
-          fingerprint: bundle.fingerprint,
-          vtxoXpub: appState.snapshot?.debugInfo?.vtxoXpub,
-          encodedVtxos: bundle.encodedVtxos,
-          presignedExits: bundle.presignedExits,
-        };
-        const minLen = appState.network === 'Bitcoin' ? 10 : 6;
-        const capsule = await encryptRecoveryCapsule(payload, pass, minLen);
-        const check = await decryptRecoveryCapsule(capsule, pass);
-        if (check.mnemonic !== appState.mnemonic) throw new Error('Verification mismatch');
-        passEl.value = '';
+    const vaultPassEl = document.getElementById('capsule-vault-pass');
+    const capPassEl = document.getElementById('capsule-passphrase');
+    const vaultPass = vaultPassEl.value;
+    const capPass = capPassEl.value || vaultPass;
+    const fb = document.getElementById('capsule-feedback');
+    try {
+      const unlocked = await unlockEncryptedVault(vaultPass);
+      const bundle = await session.buildPresignedWatchtowerBundle();
+      const payload = {
+        mnemonic: unlocked.mnemonic,
+        watchtowerSecret: unlocked.watchtowerSecret,
+        network: appState.network,
+        fingerprint: bundle.fingerprint,
+        vtxoXpub: appState.snapshot?.debugInfo?.vtxoXpub,
+        encodedVtxos: bundle.encodedVtxos,
+        presignedExits: bundle.presignedExits,
+      };
+      const minLen = appState.network === 'Bitcoin' ? 10 : 6;
+      const capsule = await encryptRecoveryCapsule(payload, capPass, minLen);
+      const check = await decryptRecoveryCapsule(capsule, capPass);
+      if (check.mnemonic !== unlocked.mnemonic) throw new Error('Verification mismatch');
+      vaultPassEl.value = '';
+      capPassEl.value = '';
 
-        downloadJsonFile(`keel-recovery-capsule-${bundle.fingerprint}.keelvault`, capsule);
-        await syncWatchtower(capsule);
-        appState.capsuleExported = true;
-        await updateVaultMeta({ capsuleExported: true });
-        renderAll();
-        fb.innerHTML = `<div class="callout safe"><strong>AES-256-GCM Capsule Verified, Downloaded &amp; Synced</strong><span>Opaque ciphertext uploaded to Watchtower (zero private keys exposed).</span></div>`;
-        showToast('Zero-Loss Recovery Capsule encrypted, verified, and synced!');
-      } catch (err) {
-        fb.innerHTML = `<div class="callout danger"><strong>${escapeHtml(err.message)}</strong></div>`;
-      }
+      downloadJsonFile(`keel-recovery-capsule-${bundle.fingerprint}.keelvault`, capsule);
+      await syncWatchtower(capsule);
+      appState.capsuleExported = true;
+      await updateVaultMeta({ capsuleExported: true });
+      renderAll();
+      fb.innerHTML = `<div class="callout safe"><strong>PBKDF2-600k + AES-256-GCM Capsule Verified &amp; Downloaded</strong><span>Header authenticated via AAD. Safe for offline or Watchtower backup.</span></div>`;
+      showToast('Zero-Loss Recovery Capsule encrypted, verified, and downloaded!');
+    } catch (err) {
+      fb.innerHTML = `<div class="callout danger"><strong>${escapeHtml(err.message)}</strong></div>`;
+    }
   });
 
   // Settings persistence
   const persistSettings = async () => {
     appState.settings.homoglyphGuard = document.getElementById('toggle-homoglyph').checked;
     appState.settings.undoBuffer = document.getElementById('toggle-undo-buffer').checked;
-    appState.settings.cooloffThresholdSat = Math.max(1000, parseInt(document.getElementById('input-cooloff-sats').value, 10) || 100000);
-    appState.settings.hotCapSat = Math.max(50000, parseInt(document.getElementById('input-hot-cap').value, 10) || 2000000);
+    appState.settings.cooloffThresholdSat = parseStrictSatoshis(document.getElementById('input-cooloff-sats').value) || 100000;
+    appState.settings.hotCapSat = parseStrictSatoshis(document.getElementById('input-hot-cap').value) || 2000000;
     appState.settings.coldAddress = document.getElementById('input-cold-addr').value.trim();
     appState.settings.watchtowerUrl = document.getElementById('input-watchtower-url').value.trim();
     if (appState.settings.watchtowerUrl) {
@@ -1281,14 +1418,20 @@ function bindEvents() {
     document.getElementById(id).addEventListener('change', persistSettings);
   });
 
-  // Lock & Wipe Vault
-  document.getElementById('btn-lock-vault').addEventListener('click', async () => {
-    await session.close();
-    appState.unlocked = false;
-    appState.mnemonic = '';
-    location.reload();
+  // Lock & Confirmed Complete Wipe (F-10)
+  document.getElementById('btn-lock-vault').addEventListener('click', lockAndClearSession);
+  document.getElementById('btn-wipe-vault').addEventListener('click', () => {
+    const inp = document.getElementById('wipe-confirm-input');
+    inp.value = '';
+    document.getElementById('btn-confirm-wipe').disabled = true;
+    openModal('modal-wipe');
   });
-  document.getElementById('btn-wipe-vault').addEventListener('click', async () => {
+  document.getElementById('wipe-confirm-input').addEventListener('input', (e) => {
+    document.getElementById('btn-confirm-wipe').disabled = e.target.value.trim() !== 'WIPE';
+  });
+  document.getElementById('btn-confirm-wipe').addEventListener('click', async () => {
+    cancelAllPendingUndoTimers();
+    clearTransientSeedModal();
     await session.close();
     await clearEncryptedVault();
     location.reload();

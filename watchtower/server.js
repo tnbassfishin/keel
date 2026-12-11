@@ -1,15 +1,15 @@
 /**
- * Bark Zero-Trust Pre-Signed Exit Watchtower Service (Hardened)
- * -------------------------------------------------------------
+ * Keel Zero-Trust Pre-Signed Exit Watchtower Service (Audit-Hardened)
+ * -------------------------------------------------------------------
  * Holds ZERO private keys, ZERO mnemonics, and ZERO spending authority.
  *
- * Security Hardening:
- *   - Strict Esplora HTTPS allowlist (prevents SSRF against internal/cloud metadata hosts)
- *   - Per-vault bearer auth (SHA-256 hashed + timingSafeEqual, derived from public xpub)
- *   - Zero-Trust payload scanner (rejects plaintext mnemonics/xprv/tprv/wif/privkey)
- *   - Hard 2 MB stream size cap + per-IP rate limiting (120 req/min)
- *   - Atomic database writes (write temp + rename, mode 0600)
- *   - Outbound fetch timeouts (8s) and strict HTTP security headers
+ * Audit Remediations Applied:
+ *   - F-01: Mandatory Bearer auth (>= 32 chars) on all vault routes; SHA-256 + timingSafeEqual;
+ *           vaultId bound strictly to bearer token hash (eliminates TOFU squatting & public-xpub guessing)
+ *   - F-05: Strict schema validation for VTXOs (positive integer expiryHeight/amountSats) & hex txHex
+ *   - F-06: Multi-wave confirmation tracking via Esplora `/tx/:txid/status` + broadcast dedup/cooldown
+ *   - F-08: Per-vault atomic 0600 JSON files (no monolithic DB serialization), MAX_VAULTS cap,
+ *           optional WATCHTOWER_REGISTRATION_KEY, and opt-in TRUST_PROXY client IP extraction
  */
 
 import http from 'node:http';
@@ -23,6 +23,7 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB hard cap
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQS = 120;
 const FETCH_TIMEOUT_MS = 8_000;
+const BROADCAST_COOLDOWN_MS = 10 * 60_000; // Do not re-broadcast same txid more than once per 10 min
 
 const DEFAULT_ALLOWED_ESPLORA = [
   'https://esplora.signet.2nd.dev',
@@ -51,9 +52,7 @@ export function normalizeEsploraUrl(rawUrl, extraAllowed = []) {
   }
 
   if (!allowedList.includes(cleaned)) {
-    throw new Error(
-      `Esplora host not in allowlist. Allowed: ${allowedList.join(', ')}`
-    );
+    throw new Error(`Esplora host not in allowlist. Allowed: ${allowedList.join(', ')}`);
   }
 
   return cleaned;
@@ -75,28 +74,92 @@ export function containsForbiddenSecrets(payloadObj) {
   return forbiddenKeys.some((marker) => raw.includes(marker));
 }
 
+export function isValidRawTxHex(hex) {
+  return typeof hex === 'string' && hex.length >= 120 && hex.length <= 800_000 && hex.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(hex);
+}
+
+/** Validate & sanitize VTXO list (F-05) */
+export function validateVtxos(rawVtxos) {
+  if (!Array.isArray(rawVtxos)) return [];
+  const cleaned = [];
+  for (const item of rawVtxos.slice(0, 500)) {
+    if (!item || typeof item !== 'object') {
+      throw new Error('Invalid VTXO entry.');
+    }
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const expiryHeight = Number(item.expiryHeight);
+    const amountSats = Number(item.amountSats);
+    if (!id || id.length > 128) throw new Error('Invalid VTXO id.');
+    if (!Number.isSafeInteger(expiryHeight) || expiryHeight <= 0 || expiryHeight > 100_000_000) {
+      throw new Error('Invalid VTXO expiryHeight.');
+    }
+    if (!Number.isSafeInteger(amountSats) || amountSats < 0 || amountSats > 2_100_000_000_000_000) {
+      throw new Error('Invalid VTXO amountSats.');
+    }
+    cleaned.push({
+      id,
+      amountSats,
+      expiryHeight,
+      kind: typeof item.kind === 'string' ? item.kind.slice(0, 32) : 'unknown',
+      exitDepth: Number.isSafeInteger(Number(item.exitDepth)) ? Number(item.exitDepth) : 0,
+    });
+  }
+  return cleaned;
+}
+
+/** Validate pre-signed waves & remaining exit txHex entries (F-05) */
+export function validateExitPackages(presignedExits, remainingExits) {
+  if (presignedExits !== null && presignedExits !== undefined) {
+    if (typeof presignedExits !== 'object' || Array.isArray(presignedExits)) {
+      throw new Error('Invalid presignedExits payload.');
+    }
+    if (Array.isArray(presignedExits.waves)) {
+      for (const wave of presignedExits.waves) {
+        if (!wave || !Array.isArray(wave.packages)) throw new Error('Invalid presigned wave.');
+        for (const pkg of wave.packages) {
+          if (pkg?.exit?.txHex && !isValidRawTxHex(pkg.exit.txHex)) {
+            throw new Error('Invalid hex in presigned exit transaction.');
+          }
+          if (pkg?.child?.txHex && !isValidRawTxHex(pkg.child.txHex)) {
+            throw new Error('Invalid hex in presigned CPFP child transaction.');
+          }
+        }
+      }
+    }
+  }
+
+  if (remainingExits !== null && remainingExits !== undefined) {
+    if (typeof remainingExits !== 'object' || Array.isArray(remainingExits)) {
+      throw new Error('Invalid remainingExits payload.');
+    }
+    if (Array.isArray(remainingExits.transactions)) {
+      for (const tx of remainingExits.transactions) {
+        if (tx?.txHex && !isValidRawTxHex(tx.txHex)) {
+          throw new Error('Invalid hex in remaining exit transaction.');
+        }
+      }
+    }
+  }
+}
+
 function hashToken(token) {
   return crypto.createHash('sha256').update(String(token)).digest();
 }
 
-function verifyBearer(req, expectedHashHex) {
-  if (!expectedHashHex) return true;
-  const auth = req.headers.authorization || '';
-  if (!auth.startsWith('Bearer ')) return false;
-  const provided = auth.slice(7).trim();
-  if (!provided) return false;
-  const providedBuf = hashToken(provided);
-  const expectedBuf = Buffer.from(expectedHashHex, 'hex');
-  if (providedBuf.length !== expectedBuf.length) return false;
-  return crypto.timingSafeEqual(providedBuf, expectedBuf);
-}
-
-function extractBearerHash(req) {
+function extractMandatoryBearer(req) {
   const auth = req.headers.authorization || '';
   if (!auth.startsWith('Bearer ')) return null;
   const token = auth.slice(7).trim();
-  if (token.length < 16) return null;
-  return hashToken(token).toString('hex');
+  if (token.length < 32 || token.length > 256) return null;
+  return token;
+}
+
+function verifyBearerHash(providedToken, expectedHashHex) {
+  if (!providedToken || !expectedHashHex) return false;
+  const providedBuf = hashToken(providedToken);
+  const expectedBuf = Buffer.from(expectedHashHex, 'hex');
+  if (providedBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
 }
 
 export function createWatchtowerServer({
@@ -106,11 +169,16 @@ export function createWatchtowerServer({
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean),
+  maxVaults = Number(process.env.WATCHTOWER_MAX_VAULTS || 1000),
+  registrationKey = process.env.WATCHTOWER_REGISTRATION_KEY || '',
+  trustProxy = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true',
   checkIntervalMs = 60_000,
   enableBackgroundLoop = true,
+  esploraFetchImpl = fetch,
 } = {}) {
-  fs.mkdirSync(dataDir, { recursive: true });
-  const dataFile = path.join(dataDir, 'watchtower-db.json');
+  const vaultsDir = path.join(dataDir, 'vaults');
+  fs.mkdirSync(vaultsDir, { recursive: true, mode: 0o700 });
+
   const allowedCorsSet =
     corsOrigins === '*'
       ? null
@@ -118,40 +186,52 @@ export function createWatchtowerServer({
 
   const rateBuckets = new Map();
 
-  function loadDb() {
+  function vaultFilePath(vaultId) {
+    return path.join(vaultsDir, `${vaultId}.json`);
+  }
+
+  function listVaultIds() {
     try {
-      if (fs.existsSync(dataFile)) {
-        return JSON.parse(fs.readFileSync(dataFile, 'utf8'));
-      }
-    } catch (err) {
-      console.error('[watchtower] Failed reading db, starting fresh:', err.message);
+      return fs
+        .readdirSync(vaultsDir)
+        .filter((f) => f.endsWith('.json'))
+        .map((f) => f.slice(0, -5));
+    } catch {
+      return [];
     }
-    return { vaults: {}, events: [] };
   }
 
-  function saveDb(dbObj) {
-    const tmpFile = `${dataFile}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(dbObj, null, 2), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmpFile, dataFile);
+  function readVault(vaultId) {
+    const p = vaultFilePath(vaultId);
+    if (!fs.existsSync(p)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(p, 'utf8'));
+    } catch {
+      return null;
+    }
   }
 
-  const db = loadDb();
+  function writeVaultAtomic(vaultId, vaultObj) {
+    const target = vaultFilePath(vaultId);
+    const tmp = `${target}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(vaultObj, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, target);
+  }
 
-  function recordEvent(vaultId, level, message, extra = {}) {
-    db.events.unshift({
-      id: `wt_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-      at: new Date().toISOString(),
-      vaultId,
-      level,
-      message,
-      ...extra,
-    });
-    db.events = db.events.slice(0, 100);
-    saveDb(db);
+  function getClientIp(req) {
+    if (trustProxy) {
+      const xff = req.headers['x-forwarded-for'];
+      if (typeof xff === 'string' && xff.trim()) {
+        // Rightmost non-empty hop added by trusted reverse proxy
+        const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+        if (parts.length > 0) return parts[parts.length - 1];
+      }
+    }
+    return req.socket?.remoteAddress || 'unknown';
   }
 
   function checkRateLimit(req) {
-    const ip = req.socket?.remoteAddress || 'unknown';
+    const ip = getClientIp(req);
     const now = Date.now();
     const bucket = rateBuckets.get(ip) || { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
     if (now > bucket.resetAt) {
@@ -181,7 +261,7 @@ export function createWatchtowerServer({
       'Referrer-Policy': 'no-referrer',
       'Cache-Control': 'no-store',
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Registration-Key',
     };
     if (allowOrigin) {
       headers['Access-Control-Allow-Origin'] = allowOrigin;
@@ -235,7 +315,7 @@ export function createWatchtowerServer({
 
   async function fetchChainTip(esploraAddress) {
     const base = normalizeEsploraUrl(esploraAddress, extraAllowedEsplora);
-    const res = await fetch(`${base}/blocks/tip/height`, {
+    const res = await esploraFetchImpl(`${base}/blocks/tip/height`, {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`Esplora tip lookup failed (${res.status})`);
@@ -246,50 +326,93 @@ export function createWatchtowerServer({
     return height;
   }
 
-  async function broadcastPresignedWave(esploraAddress, wave, fallbackTransactions = []) {
+  async function fetchTxConfirmed(esploraAddress, txid) {
+    if (!txid || !/^[0-9a-fA-F]{64}$/.test(txid)) return false;
     const base = normalizeEsploraUrl(esploraAddress, extraAllowedEsplora);
+    try {
+      const res = await esploraFetchImpl(`${base}/tx/${txid}/status`, {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!res.ok) return false;
+      const data = await res.json();
+      return Boolean(data && data.confirmed);
+    } catch {
+      return false;
+    }
+  }
+
+  async function isWaveConfirmed(esploraAddress, wave) {
+    if (!wave || !Array.isArray(wave.packages) || wave.packages.length === 0) return true;
+    const txids = [];
+    for (const pkg of wave.packages) {
+      if (pkg.exit?.txid) txids.push(pkg.exit.txid);
+    }
+    if (!txids.length) return false;
+    const statuses = await Promise.all(txids.map((id) => fetchTxConfirmed(esploraAddress, id)));
+    return statuses.every(Boolean);
+  }
+
+  async function broadcastWaveWithDedup(vault, wave, fallbackTransactions = []) {
+    const base = normalizeEsploraUrl(vault.esploraAddress, extraAllowedEsplora);
+    const now = Date.now();
+    vault.broadcastedTxids = vault.broadcastedTxids || {};
     const results = [];
 
     if (wave && Array.isArray(wave.packages) && wave.packages.length > 0) {
       for (const pkg of wave.packages) {
-        const txHexList = [pkg.exit?.txHex, pkg.child?.txHex].filter(Boolean);
+        const key = pkg.exit?.txid || pkg.vtxoId;
+        const lastSent = vault.broadcastedTxids[key] || 0;
+        if (now - lastSent < BROADCAST_COOLDOWN_MS) {
+          results.push({ vtxoId: pkg.vtxoId, txid: key, skipped: 'cooldown' });
+          continue;
+        }
+        const txHexList = [pkg.exit?.txHex, pkg.child?.txHex].filter(isValidRawTxHex);
         if (!txHexList.length) continue;
         try {
-          const res = await fetch(`${base}/txs/package`, {
+          const res = await esploraFetchImpl(`${base}/txs/package`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(txHexList),
             signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
           });
           const body = await res.text();
-          results.push({ vtxoId: pkg.vtxoId, method: 'package', ok: res.ok, status: res.status, response: body.slice(0, 200) });
+          if (res.ok) vault.broadcastedTxids[key] = now;
+          results.push({ vtxoId: pkg.vtxoId, txid: key, method: 'package', ok: res.ok, status: res.status, response: body.slice(0, 200) });
         } catch (err) {
-          results.push({ vtxoId: pkg.vtxoId, method: 'package', ok: false, error: err.message });
+          results.push({ vtxoId: pkg.vtxoId, txid: key, method: 'package', ok: false, error: err.message });
         }
       }
       return results;
     }
 
     for (const tx of fallbackTransactions) {
-      if (!tx?.txHex) continue;
+      if (!isValidRawTxHex(tx?.txHex)) continue;
+      const key = tx.txid || tx.txHex.slice(0, 32);
+      const lastSent = vault.broadcastedTxids[key] || 0;
+      if (now - lastSent < BROADCAST_COOLDOWN_MS) {
+        results.push({ txid: key, skipped: 'cooldown' });
+        continue;
+      }
       try {
-        const res = await fetch(`${base}/tx`, {
+        const res = await esploraFetchImpl(`${base}/tx`, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain' },
           body: tx.txHex,
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
         const body = await res.text();
-        results.push({ txid: tx.txid, method: 'single-tx', ok: res.ok, status: res.status, response: body.slice(0, 200) });
+        if (res.ok) vault.broadcastedTxids[key] = now;
+        results.push({ txid: key, method: 'single-tx', ok: res.ok, status: res.status, response: body.slice(0, 200) });
       } catch (err) {
-        results.push({ txid: tx.txid, method: 'single-tx', ok: false, error: err.message });
+        results.push({ txid: key, method: 'single-tx', ok: false, error: err.message });
       }
     }
     return results;
   }
 
+  /** Multi-wave emergency exit progression (F-06) */
   async function checkVault(vaultId, { dryRun = false, forceSimulateTrigger = false } = {}) {
-    const vault = db.vaults[vaultId];
+    const vault = readVault(vaultId);
     if (!vault) {
       const err = new Error('Vault not found');
       err.statusCode = 404;
@@ -302,8 +425,8 @@ export function createWatchtowerServer({
       currentTip = await fetchChainTip(vault.esploraAddress);
       vault.lastKnownTip = currentTip;
       tipSource = 'esplora-live';
-    } catch (err) {
-      recordEvent(vaultId, 'warn', `Could not reach Esplora: ${err.message}`);
+    } catch {
+      // keep cached tip
     }
 
     const leadBlocks = Number(vault.triggerLeadBlocks || 144);
@@ -317,26 +440,38 @@ export function createWatchtowerServer({
 
     let broadcastReport = null;
     if (urgent.length > 0) {
+      const waves = vault.presignedExits?.waves || [];
+      let waveIdx = Number(vault.currentWaveIndex || 0);
+
       if (dryRun || forceSimulateTrigger) {
         broadcastReport = {
           mode: 'dry-run-verified',
           urgentVtxoCount: urgent.length,
-          wavesReady: vault.presignedExits?.waves?.length || 0,
+          currentWaveIndex: waveIdx,
+          wavesReady: waves.length,
           remainingTxCount: vault.remainingExits?.transactions?.length || 0,
-          message: 'Pre-signed exit package verified and ready for immediate Esplora package broadcast.',
+          message: 'Pre-signed multi-wave exit package verified and ready for Esplora broadcast.',
         };
-        recordEvent(vaultId, 'info', `Watchtower verified emergency broadcast readiness for ${urgent.length} VTXO(s).`);
       } else {
-        const firstWave = vault.presignedExits?.waves?.[0] || null;
-        const fallbackTxs = vault.remainingExits?.transactions || [];
-        const outcomes = await broadcastPresignedWave(vault.esploraAddress, firstWave, fallbackTxs);
-        broadcastReport = { mode: 'live-broadcast', outcomes };
-        vault.lastEmergencyBroadcastAt = new Date().toISOString();
-        recordEvent(vaultId, 'alert', `Auto-broadcast emergency exit for ${urgent.length} expiring VTXO(s)!`, { outcomes });
+        // Advance past any already-confirmed waves (F-06)
+        while (waveIdx < waves.length && (await isWaveConfirmed(vault.esploraAddress, waves[waveIdx]))) {
+          waveIdx += 1;
+        }
+        vault.currentWaveIndex = waveIdx;
+
+        if (waves.length > 0 && waveIdx >= waves.length) {
+          broadcastReport = { mode: 'all-waves-confirmed', currentWaveIndex: waveIdx, totalWaves: waves.length };
+        } else {
+          const activeWave = waves[waveIdx] || null;
+          const fallbackTxs = vault.remainingExits?.transactions || [];
+          const outcomes = await broadcastWaveWithDedup(vault, activeWave, fallbackTxs);
+          broadcastReport = { mode: 'live-broadcast', currentWaveIndex: waveIdx, totalWaves: waves.length, outcomes };
+          vault.lastEmergencyBroadcastAt = new Date().toISOString();
+        }
       }
     }
 
-    saveDb(db);
+    writeVaultAtomic(vaultId, vault);
     return {
       vaultId,
       network: vault.network,
@@ -345,6 +480,7 @@ export function createWatchtowerServer({
       triggerLeadBlocks: leadBlocks,
       monitoredVtxoCount: vtxos.length,
       urgentVtxos: urgent,
+      currentWaveIndex: Number(vault.currentWaveIndex || 0),
       hasEncryptedCapsule: Boolean(vault.encryptedCapsule),
       broadcastReport,
       lastCheckedAt: vault.lastCheckedAt,
@@ -366,80 +502,100 @@ export function createWatchtowerServer({
 
     try {
       if (req.method === 'GET' && pathname === '/health') {
-        const vaultList = Object.values(db.vaults);
-        const totalVtxos = vaultList.reduce((sum, v) => sum + (v.vtxos?.length || 0), 0);
+        const ids = listVaultIds();
         return sendJson(req, res, 200, {
           status: 'online',
           service: 'keel-zero-trust-watchtower',
           zeroCustodyProof: 'Stores only pre-signed exit txs and opaque AES-256-GCM ciphertexts. Zero private keys.',
-          watchedVaults: vaultList.length,
-          watchedVtxos: totalVtxos,
+          watchedVaults: ids.length,
         });
       }
 
-      const syncMatch = pathname.match(/^\/api\/v1\/vaults\/([a-zA-Z0-9_-]{4,64})\/sync$/);
+      const syncMatch = pathname.match(/^\/api\/v1\/vaults\/([a-zA-Z0-9_-]{8,64})\/sync$/);
       if (req.method === 'POST' && syncMatch) {
         const vaultId = syncMatch[1];
-        const body = await readBody(req);
+        const bearer = extractMandatoryBearer(req);
+        if (!bearer) {
+          return sendJson(req, res, 401, { error: 'Authorization Bearer token (>= 32 chars) is required.' });
+        }
 
+        const existing = readVault(vaultId);
+        if (existing) {
+          if (!verifyBearerHash(bearer, existing.authTokenHash)) {
+            return sendJson(req, res, 403, { error: 'Unauthorized vault bearer token.' });
+          }
+        } else {
+          if (registrationKey) {
+            const providedKey = String(req.headers['x-registration-key'] || '');
+            if (!providedKey || !verifyBearerHash(providedKey, hashToken(registrationKey).toString('hex'))) {
+              return sendJson(req, res, 403, { error: 'Invalid or missing Watchtower registration key.' });
+            }
+          }
+          if (listVaultIds().length >= maxVaults) {
+            return sendJson(req, res, 507, { error: 'Watchtower vault capacity reached.' });
+          }
+        }
+
+        const body = await readBody(req);
         if (containsForbiddenSecrets(body)) {
           return sendJson(req, res, 400, {
-            error: 'Zero-Trust Policy Violation: Watchtower refuses plaintext mnemonics or private keys. Encrypt capsules client-side first.',
+            error: 'Zero-Trust Policy Violation: Watchtower refuses plaintext mnemonics or private keys.',
           });
         }
 
-        const existing = db.vaults[vaultId];
-        if (existing && !verifyBearer(req, existing.authTokenHash)) {
-          return sendJson(req, res, 403, { error: 'Unauthorized vault bearer token.' });
-        }
-
         let safeEsplora;
+        let validatedVtxos;
         try {
           safeEsplora = normalizeEsploraUrl(
             body.esploraAddress || existing?.esploraAddress || DEFAULT_ALLOWED_ESPLORA[0],
             extraAllowedEsplora
           );
+          validatedVtxos = body.vtxos !== undefined ? validateVtxos(body.vtxos) : existing?.vtxos || [];
+          validateExitPackages(body.presignedExits, body.remainingExits);
         } catch (err) {
           return sendJson(req, res, 400, { error: err.message });
         }
 
-        const authTokenHash = existing?.authTokenHash || extractBearerHash(req);
         const leadBlocks = Math.min(2016, Math.max(6, Number(body.triggerLeadBlocks || existing?.triggerLeadBlocks || 144)));
-
-        db.vaults[vaultId] = {
+        const nextVault = {
           vaultId,
-          authTokenHash,
+          authTokenHash: existing ? existing.authTokenHash : hashToken(bearer).toString('hex'),
           network: body.network === 'Bitcoin' ? 'Bitcoin' : 'Signet',
           esploraAddress: safeEsplora,
           mailboxId: typeof body.mailboxId === 'string' ? body.mailboxId.slice(0, 128) : existing?.mailboxId || '',
           triggerLeadBlocks: leadBlocks,
-          vtxos: Array.isArray(body.vtxos) ? body.vtxos.slice(0, 500) : existing?.vtxos || [],
-          remainingExits: body.remainingExits || existing?.remainingExits || { exits: [], transactions: [] },
-          presignedExits: body.presignedExits || existing?.presignedExits || null,
-          encryptedCapsule: body.encryptedCapsule || existing?.encryptedCapsule || null,
+          vtxos: validatedVtxos,
+          remainingExits: body.remainingExits !== undefined ? body.remainingExits : existing?.remainingExits || { exits: [], transactions: [] },
+          presignedExits: body.presignedExits !== undefined ? body.presignedExits : existing?.presignedExits || null,
+          encryptedCapsule: body.encryptedCapsule !== undefined ? body.encryptedCapsule : existing?.encryptedCapsule || null,
+          currentWaveIndex: body.presignedExits !== undefined ? 0 : Number(existing?.currentWaveIndex || 0),
+          broadcastedTxids: existing?.broadcastedTxids || {},
           lastSyncedAt: new Date().toISOString(),
-          lastKnownTip: Number(body.tipHeight) || existing?.lastKnownTip || 0,
+          lastKnownTip: Number.isSafeInteger(Number(body.tipHeight)) && Number(body.tipHeight) > 0
+            ? Number(body.tipHeight)
+            : existing?.lastKnownTip || 0,
         };
-        saveDb(db);
-        recordEvent(vaultId, 'info', `Synced ${db.vaults[vaultId].vtxos.length} VTXO(s) & zero-trust exit guard.`);
+        writeVaultAtomic(vaultId, nextVault);
 
         return sendJson(req, res, 200, {
           ok: true,
           vaultId,
-          armedVtxos: db.vaults[vaultId].vtxos.length,
-          presignedWaves: db.vaults[vaultId].presignedExits?.waves?.length || 0,
-          remainingTxCount: db.vaults[vaultId].remainingExits?.transactions?.length || 0,
-          hasEncryptedCapsule: Boolean(db.vaults[vaultId].encryptedCapsule),
-          lastSyncedAt: db.vaults[vaultId].lastSyncedAt,
+          armedVtxos: nextVault.vtxos.length,
+          presignedWaves: nextVault.presignedExits?.waves?.length || 0,
+          remainingTxCount: nextVault.remainingExits?.transactions?.length || 0,
+          hasEncryptedCapsule: Boolean(nextVault.encryptedCapsule),
+          lastSyncedAt: nextVault.lastSyncedAt,
         });
       }
 
-      const checkMatch = pathname.match(/^\/api\/v1\/vaults\/([a-zA-Z0-9_-]{4,64})\/check$/);
+      const checkMatch = pathname.match(/^\/api\/v1\/vaults\/([a-zA-Z0-9_-]{8,64})\/check$/);
       if (req.method === 'POST' && checkMatch) {
+        const bearer = extractMandatoryBearer(req);
+        if (!bearer) return sendJson(req, res, 401, { error: 'Authorization Bearer token required.' });
         const vaultId = checkMatch[1];
-        const existing = db.vaults[vaultId];
+        const existing = readVault(vaultId);
         if (!existing) return sendJson(req, res, 404, { error: 'Vault not found.' });
-        if (!verifyBearer(req, existing.authTokenHash)) {
+        if (!verifyBearerHash(bearer, existing.authTokenHash)) {
           return sendJson(req, res, 403, { error: 'Unauthorized vault bearer token.' });
         }
         const body = await readBody(req);
@@ -450,23 +606,30 @@ export function createWatchtowerServer({
         return sendJson(req, res, 200, report);
       }
 
-      const capsuleMatch = pathname.match(/^\/api\/v1\/vaults\/([a-zA-Z0-9_-]{4,64})\/capsule$/);
+      const capsuleMatch = pathname.match(/^\/api\/v1\/vaults\/([a-zA-Z0-9_-]{8,64})\/capsule$/);
       if (req.method === 'GET' && capsuleMatch) {
-        const vault = db.vaults[capsuleMatch[1]];
-        if (!vault || !vault.encryptedCapsule) {
-          return sendJson(req, res, 404, { error: 'No encrypted recovery capsule stored for this vault.' });
+        const bearer = extractMandatoryBearer(req);
+        if (!bearer) return sendJson(req, res, 401, { error: 'Authorization Bearer token required.' });
+        const vault = readVault(capsuleMatch[1]);
+        if (!vault) {
+          return sendJson(req, res, 404, { error: 'Vault not found.' });
         }
-        if (!verifyBearer(req, vault.authTokenHash)) {
+        if (!verifyBearerHash(bearer, vault.authTokenHash)) {
           return sendJson(req, res, 403, { error: 'Unauthorized vault bearer token.' });
+        }
+        if (!vault.encryptedCapsule) {
+          return sendJson(req, res, 404, { error: 'No encrypted recovery capsule stored for this vault.' });
         }
         return sendJson(req, res, 200, vault.encryptedCapsule);
       }
 
-      const vaultMatch = pathname.match(/^\/api\/v1\/vaults\/([a-zA-Z0-9_-]{4,64})$/);
+      const vaultMatch = pathname.match(/^\/api\/v1\/vaults\/([a-zA-Z0-9_-]{8,64})$/);
       if (req.method === 'GET' && vaultMatch) {
-        const vault = db.vaults[vaultMatch[1]];
+        const bearer = extractMandatoryBearer(req);
+        if (!bearer) return sendJson(req, res, 401, { error: 'Authorization Bearer token required.' });
+        const vault = readVault(vaultMatch[1]);
         if (!vault) return sendJson(req, res, 404, { error: 'Vault not registered yet.' });
-        if (!verifyBearer(req, vault.authTokenHash)) {
+        if (!verifyBearerHash(bearer, vault.authTokenHash)) {
           return sendJson(req, res, 403, { error: 'Unauthorized vault bearer token.' });
         }
         return sendJson(req, res, 200, {
@@ -476,6 +639,7 @@ export function createWatchtowerServer({
           triggerLeadBlocks: vault.triggerLeadBlocks,
           armedVtxos: vault.vtxos?.length || 0,
           presignedWaves: vault.presignedExits?.waves?.length || 0,
+          currentWaveIndex: Number(vault.currentWaveIndex || 0),
           remainingTxCount: vault.remainingExits?.transactions?.length || 0,
           hasEncryptedCapsule: Boolean(vault.encryptedCapsule),
           lastSyncedAt: vault.lastSyncedAt,
@@ -493,11 +657,11 @@ export function createWatchtowerServer({
   let intervalHandle = null;
   if (enableBackgroundLoop) {
     intervalHandle = setInterval(async () => {
-      for (const vaultId of Object.keys(db.vaults)) {
+      for (const vaultId of listVaultIds()) {
         try {
           await checkVault(vaultId, { dryRun: false });
         } catch (err) {
-          console.error(`[watchtower] Periodic check error for ${vaultId}:`, err.message);
+          console.error(`[keel-watchtower] Periodic check error for ${vaultId}:`, err.message);
         }
       }
     }, checkIntervalMs);
@@ -519,6 +683,6 @@ if (isDirectRun) {
   const host = process.env.WATCHTOWER_HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
   const server = createWatchtowerServer();
   server.listen(port, host, () => {
-    console.log(`[bark-watchtower] Hardened Zero-Trust Exit Watchtower listening on http://${host}:${port}`);
+    console.log(`[keel-watchtower] Audit-Hardened Zero-Trust Exit Watchtower listening on http://${host}:${port}`);
   });
 }

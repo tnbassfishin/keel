@@ -1,5 +1,6 @@
 node_modules/
 dist/
 watchtower/watchtower-db.json
+watchtower/vaults/
 public/bark_ffi_wasm_bg.wasm
 .DS_Store

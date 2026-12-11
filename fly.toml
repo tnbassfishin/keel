@@ -8,6 +8,7 @@ primary_region = "iad"
   WATCHTOWER_HOST = "0.0.0.0"
   WATCHTOWER_PORT = "8787"
   WATCHTOWER_DATA_DIR = "/data"
+  TRUST_PROXY = "1"
 
 [http_service]
   internal_port = 8787

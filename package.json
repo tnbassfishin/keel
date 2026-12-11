@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "sync-wasm": "mkdir -p public && cp node_modules/@secondts/bark/web/bark_ffi_wasm_bg.wasm public/bark_ffi_wasm_bg.wasm",
+    "sync-wasm": "node scripts/sync-wasm.mjs",
     "predev": "npm run sync-wasm",
     "prebuild": "npm run sync-wasm",
     "dev": "vite --host 127.0.0.1 --port 5173",
