@@ -337,11 +337,18 @@ function applyTheme() {
   if (lbl) lbl.textContent = appState.theme === 'dark' ? 'Switch to Warm Paper' : 'Switch to Dark Obsidian';
 }
 
+function syncModalBodyLock() {
+  const anyOpen = Boolean(document.querySelector('.modal-backdrop.open'));
+  document.body.classList.toggle('modal-open', anyOpen);
+}
+
 function openModal(id) {
   document.getElementById(id).classList.add('open');
+  syncModalBodyLock();
 }
 function closeModal(id) {
   document.getElementById(id).classList.remove('open');
+  syncModalBodyLock();
   if (id === 'modal-qr-scanner') qrScanner.stop();
   if (id === 'modal-send') {
     appState.scannedQrAmountSats = null;
@@ -991,11 +998,19 @@ async function openLiveSession({ mnemonic, watchtowerSecret, network, seedVerifi
 
   appState.unlocked = true;
   resetIdleAutoLock();
+
+  // Populate the entire dashboard BEFORE lifting the Vault Gate so 0 sats never flashes on screen
+  renderAll();
+  if (document.activeElement && typeof document.activeElement.blur === 'function') {
+    document.activeElement.blur();
+  }
+  window.scrollTo(0, 0);
   document.getElementById('vault-gate').classList.remove('open');
+  syncModalBodyLock();
   gateStatus.textContent = '';
 
-  renderAll();
-  await syncWatchtower();
+  // Sync Watchtower smoothly in the background without blocking or janking the initial dashboard reveal
+  syncWatchtower().catch(() => {});
 
   clearInterval(autoSyncTimer);
   autoSyncTimer = setInterval(async () => {
@@ -1343,6 +1358,7 @@ function bindEvents() {
     const pass = passEl.value;
     const status = document.getElementById('gate-status');
     const btn = document.getElementById('btn-unlock-vault');
+    passEl.blur();
     btn.disabled = true;
     try {
       status.textContent = 'Decrypting IndexedDB vault...';
@@ -2056,6 +2072,7 @@ function bindEvents() {
 async function boot() {
   applyTheme();
   bindEvents();
+  syncModalBodyLock();
   window.addEventListener('afterprint', clearPrintBackupSheet);
   const fiatSel = document.getElementById('select-fiat-currency');
   if (fiatSel) fiatSel.value = appState.settings.fiatCurrency;
@@ -2071,15 +2088,24 @@ async function boot() {
   ['pointerdown', 'keydown', 'touchstart'].forEach((evt) => {
     window.addEventListener(evt, resetIdleAutoLock, { passive: true });
   });
-  const exists = await hasEncryptedVault();
-  if (exists) {
-    const meta = await getVaultMetadata();
-    document.getElementById('gate-tabs').style.display = 'none';
-    document.getElementById('gate-create-panel').style.display = 'none';
-    document.getElementById('gate-restore-panel').style.display = 'none';
-    document.getElementById('gate-unlock-panel').style.display = 'flex';
-    document.getElementById('gate-existing-meta').textContent =
-      `Encrypted ${meta?.network || 'Signet'} vault stored in IndexedDB (AES-256-GCM). Enter passphrase to unlock.`;
+
+  const gate = document.getElementById('vault-gate');
+  try {
+    const exists = await hasEncryptedVault();
+    if (exists) {
+      const meta = await getVaultMetadata();
+      document.getElementById('gate-tabs').style.display = 'none';
+      document.getElementById('gate-create-panel').style.display = 'none';
+      document.getElementById('gate-restore-panel').style.display = 'none';
+      document.getElementById('gate-unlock-panel').style.display = 'flex';
+      document.getElementById('gate-existing-meta').textContent =
+        `Encrypted ${meta?.network || 'Signet'} vault stored in IndexedDB (AES-256-GCM). Enter passphrase to unlock.`;
+    }
+  } finally {
+    gate?.removeAttribute('data-booting');
+    requestAnimationFrame(() => {
+      document.documentElement.classList.add('theme-transitions');
+    });
   }
 }
 

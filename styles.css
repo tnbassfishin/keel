@@ -122,7 +122,14 @@ html, body {
   touch-action: manipulation;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+html.theme-transitions, html.theme-transitions body {
+  transition: background-color 0.18s ease, color 0.18s ease;
+}
+
+body.modal-open {
+  overflow: hidden;
 }
 
 button, a, input, select, textarea, [role="button"] {
@@ -1178,8 +1185,9 @@ button, a, input, select, textarea, [role="button"] {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(12, 11, 9, 0.62);
+  background: rgba(12, 11, 9, 0.64);
   backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   display: none;
   align-items: center;
   justify-content: center;
@@ -1189,6 +1197,40 @@ button, a, input, select, textarea, [role="button"] {
 
 .modal-backdrop.open {
   display: flex;
+}
+
+/* Vault Gate uses an opaque matte canvas so the empty locked shell never bleeds or flickers on mobile */
+#vault-gate {
+  background: var(--bg-canvas);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+#vault-gate .modal {
+  animation: none;
+}
+
+#vault-gate[data-booting="true"] #gate-tabs,
+#vault-gate[data-booting="true"] #gate-create-panel,
+#vault-gate[data-booting="true"] #gate-restore-panel,
+#vault-gate[data-booting="true"] #gate-unlock-panel {
+  display: none !important;
+}
+
+/* Keep the locked app shell pre-measured but invisible while the Vault Gate is open */
+#vault-gate.open ~ .app-shell,
+#vault-gate.open ~ .mobile-nav {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+@media (max-width: 860px) {
+  /* Avoid iOS Safari GPU flicker when modals animate over backdrop-filter + fixed mobile nav */
+  .modal-backdrop:not(#vault-gate) {
+    background: rgba(12, 11, 9, 0.72);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
 }
 
 .modal {
