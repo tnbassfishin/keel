@@ -1,0 +1,22 @@
+{
+  "name": "bark-zero-loss-wallet",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync-wasm": "mkdir -p public && cp node_modules/@secondts/bark/web/bark_ffi_wasm_bg.wasm public/bark_ffi_wasm_bg.wasm",
+    "predev": "npm run sync-wasm",
+    "prebuild": "npm run sync-wasm",
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "watchtower": "node watchtower/server.js"
+  },
+  "dependencies": {
+    "@secondts/bark": "^0.29.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "vite": "^6.2.0"
+  }
+}

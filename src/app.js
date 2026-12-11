@@ -1,0 +1,1183 @@
+import QRCode from 'qrcode';
+import {
+  RealBarkSession,
+  NETWORK_PRESETS,
+  createRealMnemonic,
+  isValidRealMnemonic,
+} from './bark-wasm-engine.js';
+import {
+  hasEncryptedVault,
+  getVaultMetadata,
+  saveEncryptedVault,
+  unlockEncryptedVault,
+  updateVaultMeta,
+  clearEncryptedVault,
+} from './vault-storage.js';
+import { WatchtowerClient } from './watchtower-client.js';
+import {
+  BARK_CONSTANTS,
+  encryptRecoveryCapsule,
+  decryptRecoveryCapsule,
+  scanDestinationSafety,
+  formatAmount,
+} from './zero-loss-engine.js';
+
+const session = new RealBarkSession();
+const watchtower = new WatchtowerClient('/watchtower-api');
+
+const appState = {
+  theme: localStorage.getItem('bark_theme') || 'light',
+  unit: 'sats',
+  unlocked: false,
+  mnemonic: '',
+  network: 'Signet',
+  seedVerified: false,
+  capsuleExported: false,
+  snapshot: null,
+  selectedVtxoId: null,
+  watchtowerStatus: { online: false, armedVtxos: 0, presignedWaves: 0, hasEncryptedCapsule: false, lastSyncedAt: null },
+  lastReceiveData: null,
+  parsedSendRequest: null,
+  parsedSendOption: null,
+  estimatedSendFee: null,
+  settings: {
+    homoglyphGuard: true,
+    undoBuffer: true,
+    cooloffThresholdSat: 100000,
+    hotCapSat: 2000000,
+    coldAddress: '',
+    watchtowerUrl: '/watchtower-api',
+  },
+};
+
+let holdInterval = null;
+let holdProgressPct = 0;
+let parseDebounce = null;
+let recvDebounce = null;
+let autoSyncTimer = null;
+
+function showToast(message, { undoAction = null, durationMs = 4500 } = {}) {
+  const tray = document.getElementById('toast-tray');
+  const toast = document.createElement('div');
+  toast.className = 'toast';
+  const span = document.createElement('span');
+  span.textContent = message;
+  toast.appendChild(span);
+
+  let undone = false;
+  if (undoAction) {
+    const btn = document.createElement('button');
+    btn.className = 'toast-undo-btn';
+    btn.type = 'button';
+    btn.textContent = 'Undo Payment';
+    btn.addEventListener('click', () => {
+      undone = true;
+      undoAction();
+      toast.remove();
+    });
+    toast.appendChild(btn);
+  }
+  tray.appendChild(toast);
+  setTimeout(() => {
+    if (!undone && toast.isConnected) toast.remove();
+  }, durationMs);
+}
+
+function applyTheme() {
+  document.documentElement.setAttribute('data-theme', appState.theme);
+  localStorage.setItem('bark_theme', appState.theme);
+  const lbl = document.getElementById('theme-toggle-label');
+  if (lbl) lbl.textContent = appState.theme === 'dark' ? 'Switch to Warm Paper' : 'Switch to Dark Obsidian';
+}
+
+function openModal(id) {
+  document.getElementById(id).classList.add('open');
+}
+function closeModal(id) {
+  document.getElementById(id).classList.remove('open');
+}
+
+function downloadJsonFile(filename, dataObj) {
+  const blob = new Blob([JSON.stringify(dataObj, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function computeZeroLossScore() {
+  const snap = appState.snapshot;
+  const exitFee = snap?.exitFeeEstimate?.exitBroadcastFeeSats || 0;
+  const onchainBal = snap?.onchainBalance?.totalSats || 0;
+  const reserveOk = exitFee === 0 || onchainBal >= exitFee;
+
+  const checks = [
+    true, // Delegated auto-refresh active in Bark config
+    appState.watchtowerStatus.online && reserveOk,
+    appState.seedVerified,
+    Boolean(appState.settings.coldAddress && appState.settings.coldAddress.length > 20),
+    appState.settings.homoglyphGuard && appState.settings.undoBuffer,
+  ];
+  return {
+    passed: checks.filter(Boolean).length,
+    total: 5,
+    exitFee,
+    onchainBal,
+    reserveOk,
+  };
+}
+
+function getSpendableVtxos() {
+  return (appState.snapshot?.vtxos || []).filter((v) => v.state?.type === 'spendable');
+}
+
+function renderVtxoTreeSvg() {
+  const container = document.getElementById('vtxo-tree-svg');
+  if (!container) return;
+
+  const active = (appState.snapshot?.vtxos || []).filter((v) => v.state?.type !== 'spent').slice(0, 4);
+  const tip = appState.snapshot?.tipHeight || 0;
+
+  if (active.length === 0) {
+    container.innerHTML = `
+      <div style="padding:26px;text-align:center;border-radius:16px;background:var(--bg-canvas);border:1px dashed var(--border-strong);color:var(--ink-secondary);font-size:13.5px;">
+        <strong>No active VTXOs yet.</strong>
+        <div style="margin-top:4px;">Receive Signet/Mainnet Bitcoin via Ark or Lightning, and your live VTXO Taproot exit tree will render here automatically.</div>
+      </div>
+    `;
+    return;
+  }
+
+  const width = 760;
+  const height = 236;
+  const leafSpacing = width / (active.length + 1);
+  const rootX = width / 2;
+  const rootY = 34;
+  const branchLeftX = width * 0.31;
+  const branchRightX = width * 0.69;
+  const branchY = 104;
+
+  let lines = `<path d="M ${rootX} ${rootY + 19} C ${rootX} 68, ${branchLeftX} 68, ${branchLeftX} ${branchY - 17}" fill="none" stroke="var(--border-strong)" stroke-width="2"/>`
+    + `<path d="M ${rootX} ${rootY + 19} C ${rootX} 68, ${branchRightX} 68, ${branchRightX} ${branchY - 17}" fill="none" stroke="var(--border-strong)" stroke-width="2"/>`;
+  let nodes = '';
+
+  active.forEach((v, idx) => {
+    const lx = leafSpacing * (idx + 1);
+    const ly = 186;
+    const parentX = idx < Math.ceil(active.length / 2) ? branchLeftX : branchRightX;
+    const isSel = v.id === appState.selectedVtxoId;
+    const blocksLeft = tip > 0 ? Math.max(0, v.expiryHeight - tip) : 0;
+    const daysLeft = blocksLeft / BARK_CONSTANTS.BLOCKS_PER_DAY;
+    const isExited = v.state?.type === 'exited';
+
+    if (isSel) {
+      lines += `<path d="M ${rootX} ${rootY + 19} C ${rootX} 68, ${parentX} 68, ${parentX} ${branchY - 17}" fill="none" stroke="var(--accent-amber)" stroke-width="2.5"/>`;
+    }
+    lines += `<path d="M ${parentX} ${branchY + 17} C ${parentX} 144, ${lx} 144, ${lx} ${ly - 24}" fill="none" stroke="${isSel ? 'var(--accent-amber)' : isExited ? 'var(--safe-green)' : 'var(--border-strong)'}" stroke-width="${isSel ? 2.5 : 1.8}" ${isExited ? 'stroke-dasharray="4 3"' : ''}/>`;
+
+    const badge = isExited ? 'ON L1 · Safe' : tip > 0 ? `${daysLeft.toFixed(1)}d · Depth ${v.exitDepth}` : `Exp #${v.expiryHeight}`;
+    nodes += `
+      <g class="tree-leaf-node" data-vtxo-id="${v.id}" style="cursor:pointer;">
+        <rect x="${lx - 86}" y="${ly - 24}" width="172" height="50" rx="13" fill="var(--bg-canvas)" stroke="${isSel ? 'var(--accent-amber)' : 'var(--border-strong)'}" stroke-width="${isSel ? 2 : 1.2}"/>
+        <text x="${lx}" y="${ly - 4}" text-anchor="middle" fill="var(--ink-primary)" font-size="12.5" font-weight="650" font-family="var(--font-sans)">${formatAmount(v.amountSats, 'sats')}</text>
+        <text x="${lx}" y="${ly + 14}" text-anchor="middle" fill="var(--safe-green)" font-size="11.5" font-weight="600" font-family="var(--font-sans)">${badge}</text>
+      </g>
+    `;
+  });
+
+  container.innerHTML = `
+    <svg width="100%" viewBox="0 0 ${width} ${height}" style="max-width:780px;display:block;margin:0 auto;">
+      ${lines}
+      <g>
+        <rect x="${rootX - 122}" y="${rootY - 19}" width="244" height="38" rx="12" fill="var(--ink-primary)"/>
+        <text x="${rootX}" y="${rootY + 4}" text-anchor="middle" fill="var(--ink-inverse)" font-size="12.5" font-weight="650" font-family="var(--font-sans)">Bitcoin L1 Shared Root UTXO</text>
+      </g>
+      <g>
+        <rect x="${branchLeftX - 76}" y="${branchY - 17}" width="152" height="34" rx="11" fill="var(--bg-subtle)" stroke="var(--border-hairline)"/>
+        <text x="${branchLeftX}" y="${branchY + 4}" text-anchor="middle" fill="var(--ink-secondary)" font-size="12" font-weight="600" font-family="var(--font-sans)">MuSig2 Branch A</text>
+      </g>
+      <g>
+        <rect x="${branchRightX - 76}" y="${branchY - 17}" width="152" height="34" rx="11" fill="var(--bg-subtle)" stroke="var(--border-hairline)"/>
+        <text x="${branchRightX}" y="${branchY + 4}" text-anchor="middle" fill="var(--ink-secondary)" font-size="12" font-weight="600" font-family="var(--font-sans)">MuSig2 Branch B</text>
+      </g>
+      ${nodes}
+    </svg>
+  `;
+
+  container.querySelectorAll('.tree-leaf-node').forEach((el) => {
+    el.addEventListener('click', () => {
+      appState.selectedVtxoId = el.dataset.vtxoId;
+      renderCoins();
+    });
+  });
+}
+
+function renderAll() {
+  applyTheme();
+  const snap = appState.snapshot;
+  if (!snap) return;
+
+  const { passed, total, exitFee, onchainBal, reserveOk } = computeZeroLossScore();
+  const arkTotal = snap.balanceSummary?.totalSats || 0;
+  const arkSpendable = snap.balanceSummary?.spendableSats || 0;
+  const combinedSats = arkTotal + onchainBal;
+  const spendableVtxos = getSpendableVtxos();
+  const tip = snap.tipHeight || 0;
+
+  // Sidebar & Header
+  document.getElementById('sidebar-network-label').textContent = `Live ${snap.network} WASM`;
+  document.getElementById('hero-network-badge').textContent = snap.network.toUpperCase();
+  document.getElementById('nav-safety-badge').textContent = `${passed}/${total}`;
+  document.getElementById('nav-safety-badge').className = `nav-badge ${passed < total ? 'warn' : ''}`;
+  document.getElementById('mobile-shield-pill').textContent = `${passed}/${total} Safe`;
+  document.getElementById('nav-vtxo-count').textContent = String(spendableVtxos.length);
+  document.getElementById('block-height-chip').textContent = tip > 0 ? `#${tip.toLocaleString('en-US')}` : '#syncing';
+  document.getElementById('server-dot').classList.toggle('offline', !snap.connectedServer);
+  document.getElementById('server-status-label').textContent = snap.connectedServer
+    ? `${snap.network} Ark Online`
+    : 'Server Offline (L1 Safe)';
+
+  // Home Hero
+  document.getElementById('hero-balance').textContent = formatAmount(combinedSats, appState.unit);
+  document.getElementById('hero-fiat-equiv').textContent =
+    appState.unit === 'usd' ? formatAmount(combinedSats, 'sats') : `${formatAmount(combinedSats, 'usd')} USD`;
+  document.getElementById('hero-breakdown').textContent =
+    `${arkSpendable.toLocaleString('en-US')} Ark spendable · ${onchainBal.toLocaleString('en-US')} L1 Exit Reserve`;
+
+  document.querySelectorAll('.unit-btn[data-unit]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.unit === appState.unit);
+  });
+
+  // Signet quick-fund card when empty
+  const faucetCard = document.getElementById('signet-faucet-card');
+  if (snap.network === 'Signet' && combinedSats === 0 && snap.arkAddress) {
+    faucetCard.style.display = 'block';
+    document.getElementById('faucet-ark-addr').textContent = snap.arkAddress;
+  } else {
+    faucetCard.style.display = 'none';
+  }
+
+  // Zero-Loss Shield Strip
+  const strip = document.getElementById('home-shield-strip');
+  strip.className = `shield-strip ${!snap.connectedServer || passed < total ? 'warning' : ''}`;
+  document.getElementById('home-shield-title').textContent = !snap.connectedServer
+    ? 'Ark Server Unreachable — Unilateral L1 Exit Ready'
+    : `Zero-Loss Shield · ${passed}/${total} Guards Active`;
+  document.getElementById('home-shield-meta').textContent = appState.watchtowerStatus.online
+    ? `Delegated auto-refresh active · Zero-Trust Watchtower armed (${appState.watchtowerStatus.armedVtxos} VTXO${appState.watchtowerStatus.armedVtxos === 1 ? '' : 's'})`
+    : 'Delegated auto-refresh active · Start Watchtower for offline exit protection';
+
+  // Sync timestamp
+  document.getElementById('last-sync-label').textContent = snap.lastSyncAt
+    ? `Synced ${new Date(snap.lastSyncAt).toLocaleTimeString()}`
+    : 'Synced';
+
+  // Movements / Activity
+  const actEl = document.getElementById('activity-list');
+  const movements = snap.movements || [];
+  if (movements.length === 0) {
+    actEl.innerHTML = `<div style="padding:20px 4px;font-size:13.5px;color:var(--ink-secondary);">No payments yet. Click <strong>Receive</strong> to generate a real BIP-321 QR code or grab free Signet sats from Second's faucet.</div>`;
+  } else {
+    actEl.innerHTML = movements
+      .slice()
+      .reverse()
+      .map((m) => {
+        const delta = m.effectiveBalanceSats || m.intendedBalanceSats || 0;
+        const isPos = delta > 0;
+        const rail = m.lightningInvoice || m.paymentHash ? 'lightning' : m.subsystemName?.toLowerCase().includes('onchain') || m.subsystemName?.toLowerCase().includes('board') ? 'onchain' : 'ark';
+        const title = `${m.subsystemName || 'Ark'} · ${m.subsystemKind || m.status}`;
+        const created = m.createdAt ? new Date(m.createdAt).toLocaleString() : 'Recent';
+        return `
+          <div class="activity-item" data-mov-id="${m.id}" role="button" tabindex="0">
+            <div class="activity-left">
+              <div class="activity-icon ${isPos ? 'in' : ''}">${isPos ? '&darr;' : '&uarr;'}</div>
+              <div style="min-width:0;">
+                <div class="activity-title">${title}</div>
+                <div class="activity-meta">
+                  <span class="rail-tag ${rail}">${rail.toUpperCase()}</span>
+                  <span>${created}</span>
+                </div>
+              </div>
+            </div>
+            <div class="activity-right">
+              <div class="activity-amount ${isPos ? 'positive' : ''}">${isPos ? '+' : ''}${formatAmount(delta, appState.unit === 'usd' ? 'sats' : appState.unit)}</div>
+              <div class="activity-fiat">${(m.offchainFeeSats || 0).toLocaleString('en-US')} sats fee</div>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+    actEl.querySelectorAll('.activity-item').forEach((el) => {
+      el.addEventListener('click', () => openReceiptModal(Number(el.dataset.movId)));
+    });
+  }
+
+  // Safety Vault View
+  const offset = 213.6 * (1 - passed / total);
+  const arc = document.getElementById('safety-ring-arc');
+  arc.style.strokeDashoffset = String(offset);
+  arc.style.stroke = passed === total ? 'var(--safe-green)' : 'var(--accent-amber)';
+  document.getElementById('safety-score-num').innerHTML = `${passed}/${total}<span>ACTIVE</span>`;
+
+  // 1. Runway
+  const firstExp = snap.firstExpiringHeight;
+  if (firstExp && tip > 0) {
+    const blocksLeft = Math.max(0, firstExp - tip);
+    const daysLeft = blocksLeft / BARK_CONSTANTS.BLOCKS_PER_DAY;
+    document.getElementById('shortest-runway-label').textContent = `${daysLeft.toFixed(1)} days (${blocksLeft.toLocaleString('en-US')} blocks)`;
+    const pct = Math.min(100, Math.max(5, (blocksLeft / 4032) * 100));
+    document.getElementById('runway-meter-fill').style.width = `${pct}%`;
+  } else {
+    document.getElementById('shortest-runway-label').textContent = spendableVtxos.length ? 'Synced' : 'No VTXOs expiring';
+    document.getElementById('runway-meter-fill').style.width = '100%';
+  }
+
+  // 2. Watchtower & Exit Reserve
+  const pillWt = document.getElementById('pill-watchtower');
+  pillWt.textContent = appState.watchtowerStatus.online ? 'Watchtower Armed' : 'Watchtower Offline';
+  pillWt.className = `pill-status ${appState.watchtowerStatus.online ? 'ok' : 'warn'}`;
+  document.getElementById('exit-reserve-label').textContent =
+    exitFee > 0 ? `${onchainBal.toLocaleString('en-US')} sats (${(onchainBal / exitFee).toFixed(1)}× covered)` : `${onchainBal.toLocaleString('en-US')} sats confirmed/pending`;
+  document.getElementById('exit-cost-estimate').textContent = `Real Bark est. exit: ${exitFee.toLocaleString('en-US')} sats (1.2× margin)`;
+  document.getElementById('watchtower-armed-meta').textContent = appState.watchtowerStatus.online
+    ? `Armed: ${appState.watchtowerStatus.armedVtxos} VTXO(s) · ${appState.watchtowerStatus.presignedWaves} wave(s)`
+    : 'Run npm run watchtower';
+  const resFill = document.getElementById('exit-reserve-fill');
+  resFill.style.width = reserveOk ? '100%' : '20%';
+  resFill.className = `meter-fill ${reserveOk ? '' : 'danger'}`;
+
+  // 3. Recovery Capsule
+  const xpub = snap.debugInfo?.vtxoXpub || '—';
+  document.getElementById('recovery-xpub-short').textContent = xpub.length > 24 ? `${xpub.slice(0, 12)}...${xpub.slice(-8)}` : xpub;
+  document.getElementById('recovery-fingerprint').textContent = snap.fingerprint || '—';
+  const pillBackup = document.getElementById('pill-backup-status');
+  pillBackup.textContent = appState.capsuleExported ? 'Capsule Synced' : appState.seedVerified ? 'Verified' : 'Verify Seed';
+  pillBackup.className = `pill-status ${appState.seedVerified ? 'ok' : 'warn'}`;
+
+  // 4. Cold Sweep & Guardrails
+  document.getElementById('input-cold-addr').value = appState.settings.coldAddress;
+  document.getElementById('input-hot-cap').value = appState.settings.hotCapSat;
+  document.getElementById('toggle-homoglyph').checked = appState.settings.homoglyphGuard;
+  document.getElementById('toggle-undo-buffer').checked = appState.settings.undoBuffer;
+  document.getElementById('input-cooloff-sats').value = appState.settings.cooloffThresholdSat;
+  document.getElementById('pill-send-guard').textContent =
+    appState.settings.homoglyphGuard && appState.settings.undoBuffer ? 'Active' : 'Partial';
+
+  // 5. Network / Settings View
+  document.getElementById('mode-pill').textContent = `Live ${snap.network} WASM`;
+  document.getElementById('settings-ark-server').textContent = snap.preset.serverAddress;
+  document.getElementById('settings-esplora').textContent = snap.preset.esploraAddress;
+  document.getElementById('settings-ark-addr').textContent = snap.arkAddress || '—';
+  document.getElementById('settings-l1-addr').textContent = snap.onchainAddress || '—';
+  document.getElementById('settings-mailbox').textContent = snap.debugInfo?.mailboxId || '—';
+  document.getElementById('input-watchtower-url').value = appState.settings.watchtowerUrl;
+
+  renderCoins();
+}
+
+function renderCoins() {
+  renderVtxoTreeSvg();
+  const snap = appState.snapshot;
+  if (!snap) return;
+
+  const vtxos = (snap.vtxos || []).filter((v) => v.state?.type !== 'spent');
+  const tip = snap.tipHeight || 0;
+  const onchainBal = snap.onchainBalance?.totalSats || 0;
+
+  document.getElementById('vtxo-summary-sub').textContent =
+    `${vtxos.length} active ${vtxos.length === 1 ? 'VTXO' : 'VTXOs'} + BDK L1 Exit Reserve (${onchainBal.toLocaleString('en-US')} sats)`;
+
+  const list = document.getElementById('vtxo-list');
+  const rows = vtxos
+    .map((v) => {
+      const blocksLeft = tip > 0 ? Math.max(0, v.expiryHeight - tip) : 0;
+      const daysLeft = blocksLeft / BARK_CONSTANTS.BLOCKS_PER_DAY;
+      const isSel = v.id === appState.selectedVtxoId;
+      return `
+        <div class="vtxo-row ${isSel ? 'selected' : ''}" data-select-vtxo="${v.id}">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong>${formatAmount(v.amountSats, 'sats')}</strong>
+              <span class="rail-tag ark">${v.kind}</span>
+              <span class="rail-tag safe">${v.state?.type || 'spendable'}</span>
+            </div>
+            <div class="mono" style="color:var(--ink-muted);margin-top:3px;">${v.id.slice(0, 26)}... · Depth ${v.exitDepth} · ${v.exitTxWeightWu} WU</div>
+          </div>
+          <div class="meter-block">
+            <div class="meter-labels">
+              <span>Expires #${v.expiryHeight.toLocaleString('en-US')}</span>
+              <span class="pill-status ok">${tip > 0 ? `${daysLeft.toFixed(1)}d left` : 'Active'}</span>
+            </div>
+            <div class="meter-track"><div class="meter-fill" style="width:${Math.min(100, Math.max(6, (blocksLeft / 4032) * 100))}%;"></div></div>
+          </div>
+          <button class="btn btn-secondary btn-sm" data-refresh-one="${v.id}" type="button">Refresh</button>
+        </div>
+      `;
+    })
+    .join('');
+
+  const reserveRow = `
+    <div class="vtxo-row" style="border-style:dashed;">
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <strong>${onchainBal.toLocaleString('en-US')} sats</strong>
+          <span class="rail-tag safe">Real BDK Taproot L1 Exit Reserve</span>
+        </div>
+        <div class="mono" style="color:var(--ink-muted);margin-top:3px;word-break:break-all;">${snap.onchainAddress || '—'}</div>
+      </div>
+      <div style="font-size:12.5px;color:var(--ink-secondary);">Funds P2A CPFP emergency exit fee bumps or boards into Ark</div>
+      <span class="pill-status ok">L1 Sovereign</span>
+    </div>
+  `;
+
+  list.innerHTML = rows + reserveRow;
+
+  list.querySelectorAll('[data-select-vtxo]').forEach((row) => {
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('button')) return;
+      appState.selectedVtxoId = row.dataset.selectVtxo;
+      renderCoins();
+    });
+  });
+  list.querySelectorAll('[data-refresh-one]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        showToast('Scheduling delegated Bark refresh...');
+        await session.refreshVtxos([btn.dataset.refreshOne]);
+        await refreshSnapshotAndWatchtower();
+        showToast('Delegated refresh submitted!');
+      } catch (err) {
+        showToast(`Refresh failed: ${err.message}`);
+      }
+    });
+  });
+}
+
+function openReceiptModal(movId) {
+  const m = (appState.snapshot?.movements || []).find((x) => x.id === movId);
+  if (!m) return;
+  const delta = m.effectiveBalanceSats || m.intendedBalanceSats || 0;
+  document.getElementById('receipt-body').innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:10px;font-size:13px;">
+      <div style="padding:14px;border-radius:14px;background:var(--bg-canvas);border:1px solid var(--border-hairline);text-align:center;">
+        <div style="color:var(--ink-secondary);">${m.subsystemName} (${m.subsystemKind})</div>
+        <div style="font-size:24px;font-weight:750;font-variant-numeric:tabular-nums;margin-top:2px;">${formatAmount(Math.abs(delta), 'sats')}</div>
+      </div>
+      <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-hairline);"><span style="color:var(--ink-secondary);">Movement ID</span><span class="mono">#${m.id}</span></div>
+      <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-hairline);"><span style="color:var(--ink-secondary);">Status</span><strong>${m.status}</strong></div>
+      <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-hairline);"><span style="color:var(--ink-secondary);">Offchain Fee</span><span class="mono">${(m.offchainFeeSats || 0).toLocaleString('en-US')} sats</span></div>
+      ${m.paymentHash ? `<div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border-hairline);"><span style="color:var(--ink-secondary);">Payment Hash</span><span class="mono" style="word-break:break-all;text-align:right;">${m.paymentHash}</span></div>` : ''}
+      <div style="display:flex;justify-content:space-between;padding:6px 0;"><span style="color:var(--ink-secondary);">Created</span><span>${m.createdAt}</span></div>
+    </div>
+  `;
+  openModal('modal-receipt');
+}
+
+/** Sync live Bark WASM wallet + push pre-signed exits to Zero-Trust Watchtower */
+async function syncWatchtower(encryptedCapsule = null) {
+  if (!appState.snapshot) return;
+  try {
+    await watchtower.health();
+    const bundle = await session.buildPresignedWatchtowerBundle();
+    const res = await watchtower.syncVault(bundle.fingerprint, {
+      network: bundle.network,
+      esploraAddress: bundle.esploraAddress,
+      mailboxId: bundle.mailboxId,
+      tipHeight: bundle.tipHeight,
+      vtxos: bundle.vtxos,
+      remainingExits: bundle.remainingExits,
+      presignedExits: bundle.presignedExits,
+      triggerLeadBlocks: bundle.network === 'Bitcoin' ? 144 : 18,
+      ...(encryptedCapsule ? { encryptedCapsule } : {}),
+    });
+    appState.watchtowerStatus = {
+      online: true,
+      armedVtxos: res.armedVtxos,
+      presignedWaves: res.presignedWaves,
+      hasEncryptedCapsule: res.hasEncryptedCapsule,
+      lastSyncedAt: res.lastSyncedAt,
+    };
+  } catch {
+    appState.watchtowerStatus = { ...appState.watchtowerStatus, online: false };
+  }
+  renderAll();
+}
+
+async function refreshSnapshotAndWatchtower() {
+  appState.snapshot = await session.sync();
+  if (!appState.selectedVtxoId && appState.snapshot?.vtxos?.length) {
+    appState.selectedVtxoId = appState.snapshot.vtxos[0].id;
+  }
+  renderAll();
+  await syncWatchtower();
+}
+
+/** Open real wallet after Create / Unlock / Restore */
+async function openLiveSession({ mnemonic, network, seedVerified = false, capsuleExported = false, settings = {} }) {
+  const gateStatus = document.getElementById('gate-status');
+  gateStatus.textContent = `Initializing @secondts/bark WebAssembly on ${network}...`;
+
+  appState.mnemonic = mnemonic;
+  appState.network = network;
+  appState.seedVerified = seedVerified;
+  appState.capsuleExported = capsuleExported;
+  appState.settings = { ...appState.settings, ...settings };
+  watchtower.setBaseUrl(appState.settings.watchtowerUrl);
+
+  appState.snapshot = await session.open({
+    network,
+    mnemonic,
+    autoRefreshStrategy: 'delegated',
+  });
+  appState.unlocked = true;
+  document.getElementById('vault-gate').classList.remove('open');
+  gateStatus.textContent = '';
+
+  renderAll();
+  await syncWatchtower();
+
+  clearInterval(autoSyncTimer);
+  autoSyncTimer = setInterval(async () => {
+    if (!appState.unlocked) return;
+    try {
+      appState.snapshot = await session.getSnapshot();
+      renderAll();
+    } catch {
+      // ignore transient poll errors
+    }
+  }, 20000);
+
+  showToast(`Connected live to Bark ${network}!`);
+}
+
+/** Real BIP-321 Scannable QR Receive */
+async function refreshReceiveQr() {
+  const qrBox = document.getElementById('recv-qr-svg');
+  const uriEl = document.getElementById('recv-uri-text');
+  const amountSat = parseInt(document.getElementById('recv-amount').value, 10) || 0;
+  qrBox.innerHTML = '<span style="font-size:12px;color:#5f5950;">Generating real BIP-321 URI...</span>';
+
+  try {
+    const data = await session.createUnifiedReceive(amountSat);
+    appState.lastReceiveData = data;
+    uriEl.textContent = data.uri;
+    const svg = await QRCode.toString(data.uri, {
+      type: 'svg',
+      width: 196,
+      margin: 1,
+      color: { dark: '#171512', light: '#FFFFFF' },
+    });
+    qrBox.innerHTML = svg;
+  } catch (err) {
+    uriEl.textContent = appState.snapshot?.arkAddress || '';
+    qrBox.innerHTML = `<span style="font-size:12px;color:#b91c1c;padding:8px;text-align:center;">${err.message}</span>`;
+  }
+}
+
+/** Real Send evaluation: Homoglyph Shield -> Bark WASM parsePaymentRequest -> estimatePaymentFee */
+async function evaluateSendForm() {
+  const dest = document.getElementById('send-dest').value;
+  const amtInput = document.getElementById('send-amount');
+  const fb = document.getElementById('send-safety-feedback');
+  const btn = document.getElementById('btn-confirm-send');
+  const btnLabel = document.getElementById('send-btn-label');
+
+  appState.parsedSendRequest = null;
+  appState.parsedSendOption = null;
+  appState.estimatedSendFee = null;
+
+  if (!dest.trim()) {
+    fb.innerHTML = '';
+    document.getElementById('send-rail-label').textContent = 'Waiting for address';
+    document.getElementById('send-fee-label').textContent = '—';
+    btn.disabled = true;
+    btnLabel.textContent = 'Enter destination & amount';
+    return;
+  }
+
+  // 1. Run Homoglyph & Invisible Character Spoof Shield FIRST
+  const safety = scanDestinationSafety(dest);
+  if (!safety.safe && appState.settings.homoglyphGuard) {
+    fb.innerHTML = safety.warnings
+      .map((w) => `<div class="callout danger"><strong>Blocked: ${w.title}</strong><span>${w.detail}</span></div>`)
+      .join('');
+    document.getElementById('send-rail-label').textContent = 'Blocked';
+    document.getElementById('send-fee-label').textContent = '—';
+    btn.disabled = true;
+    btnLabel.textContent = 'Blocked by Spoof Shield';
+    return;
+  }
+
+  // 2. Parse with real Bark WASM `parsePaymentRequest`
+  try {
+    const parsed = await session.parsePayment(dest);
+    appState.parsedSendRequest = parsed;
+    const option = parsed.defaultOption || parsed.options?.find((o) => !o.errors || o.errors.length === 0) || parsed.options?.[0];
+    appState.parsedSendOption = option;
+
+    if (parsed.amountSats && !amtInput.value) {
+      amtInput.value = String(parsed.amountSats);
+    }
+
+    const amountSat = parseInt(amtInput.value, 10) || parsed.amountSats || 0;
+    const methodType = option?.method?.type || 'unknown';
+    document.getElementById('send-rail-label').textContent = methodType.toUpperCase();
+
+    if (!option || (option.errors && option.errors.length > 0)) {
+      const errText = option?.errors?.map((e) => e.type || JSON.stringify(e)).join(', ') || 'No payable method found';
+      fb.innerHTML = `<div class="callout warn"><strong>Bark Payment Check</strong><span>${errText}</span></div>`;
+      btn.disabled = true;
+      btnLabel.textContent = 'Destination not payable on this network';
+      return;
+    }
+
+    fb.innerHTML = `<div class="callout safe"><strong>Verified by Spoof Shield &amp; Bark WASM</strong><span>Valid ${methodType.toUpperCase()} destination on ${appState.network}.</span></div>`;
+
+    if (amountSat > 0) {
+      try {
+        const feeEst = await session.estimateFee(option.method, amountSat);
+        appState.estimatedSendFee = feeEst;
+        document.getElementById('send-fee-label').textContent = `${(feeEst.feeSats || 0).toLocaleString('en-US')} sats`;
+      } catch {
+        document.getElementById('send-fee-label').textContent = methodType === 'ark' ? '0 sats' : 'Calculated on send';
+      }
+    } else {
+      document.getElementById('send-fee-label').textContent = 'Enter amount';
+    }
+
+    const spendable = appState.snapshot?.balanceSummary?.spendableSats || 0;
+    const estFee = appState.estimatedSendFee?.feeSats || 0;
+    const insufficient = amountSat > 0 && amountSat + estFee > spendable;
+    if (insufficient) {
+      fb.innerHTML += `<div class="callout danger" style="margin-top:6px;"><strong>Insufficient Spendable Ark Balance</strong><span>Available: ${spendable.toLocaleString('en-US')} sats (your BDK L1 Exit Reserve stays protected).</span></div>`;
+    }
+
+    const canSend = amountSat > 0 && !insufficient;
+    btn.disabled = !canSend;
+    const needsHold = canSend && amountSat >= appState.settings.cooloffThresholdSat;
+    btn.dataset.needsHold = needsHold ? '1' : '0';
+    btnLabel.textContent = !canSend
+      ? 'Enter valid amount'
+      : needsHold
+        ? `Hold to Confirm Large Send (${amountSat.toLocaleString('en-US')} sats)`
+        : `Send ${amountSat.toLocaleString('en-US')} sats via ${methodType.toUpperCase()}`;
+  } catch (err) {
+    fb.innerHTML = `<div class="callout warn"><strong>Unrecognized Payment Request</strong><span>${err.message || 'Paste a valid Signet/Mainnet Ark, Lightning, or Bitcoin address.'}</span></div>`;
+    document.getElementById('send-rail-label').textContent = 'Invalid';
+    document.getElementById('send-fee-label').textContent = '—';
+    btn.disabled = true;
+    btnLabel.textContent = 'Enter valid destination';
+  }
+}
+
+function executeSendPayment() {
+  const option = appState.parsedSendOption;
+  const amountSat = parseInt(document.getElementById('send-amount').value, 10) || appState.parsedSendRequest?.amountSats || 0;
+  const comment = document.getElementById('send-note').value.trim();
+  if (!option || amountSat <= 0) return;
+
+  closeModal('modal-send');
+  document.getElementById('send-dest').value = '';
+  document.getElementById('send-amount').value = '';
+  document.getElementById('send-note').value = '';
+  document.getElementById('send-hold-progress').style.width = '0%';
+
+  const broadcastNow = async () => {
+    try {
+      showToast(`Broadcasting ${amountSat.toLocaleString('en-US')} sats via Bark WASM...`);
+      await session.sendPayment({ method: option.method, amountSats: amountSat, comment });
+      await refreshSnapshotAndWatchtower();
+      showToast(`Sent ${amountSat.toLocaleString('en-US')} sats cleanly!`);
+    } catch (err) {
+      showToast(`Payment error: ${err.message}`);
+    }
+  };
+
+  if (appState.settings.undoBuffer) {
+    const timer = setTimeout(broadcastNow, 5000);
+    showToast(`Sending ${amountSat.toLocaleString('en-US')} sats in 5s...`, {
+      durationMs: 5000,
+      undoAction: () => {
+        clearTimeout(timer);
+        showToast('Payment recalled before broadcast! Zero sats left your wallet.');
+      },
+    });
+  } else {
+    broadcastNow();
+  }
+}
+
+/** Seed Checkup */
+function renderSeedModal() {
+  const words = appState.mnemonic.split(/\s+/).filter(Boolean);
+  const grid = document.getElementById('seed-grid');
+  grid.classList.add('blurred');
+  document.getElementById('btn-toggle-seed').textContent = 'Reveal Words';
+  document.getElementById('seed-quiz-area').style.display = 'none';
+  grid.innerHTML = words
+    .map((w, i) => `<div class="seed-word"><span class="seed-idx">${i + 1}.</span><span class="seed-text">${w}</span></div>`)
+    .join('');
+}
+
+function startSeedQuiz() {
+  const words = appState.mnemonic.split(/\s+/).filter(Boolean);
+  const quizArea = document.getElementById('seed-quiz-area');
+  const indices = [2, 6, 10];
+  quizArea.style.display = 'flex';
+  quizArea.innerHTML = `
+    <div style="font-size:13px;font-weight:600;">Confirm words #3, #7, and #11 from your phrase:</div>
+    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">
+      ${indices
+        .map(
+          (idx) => `
+          <div class="field">
+            <label>Word #${idx + 1}</label>
+            <input class="input input-mono quiz-word-input" data-idx="${idx}" type="text" placeholder="word" />
+          </div>`
+        )
+        .join('')}
+    </div>
+    <button class="btn btn-safe btn-sm" id="btn-submit-quiz" type="button">Verify Backup</button>
+  `;
+  document.getElementById('btn-submit-quiz').addEventListener('click', async () => {
+    const ok = Array.from(quizArea.querySelectorAll('.quiz-word-input')).every(
+      (inp) => inp.value.trim().toLowerCase() === words[Number(inp.dataset.idx)]
+    );
+    if (ok) {
+      appState.seedVerified = true;
+      await updateVaultMeta({ seedVerified: true });
+      renderAll();
+      closeModal('modal-seed');
+      showToast('Real BIP-39 recovery phrase verified!');
+    } else {
+      showToast('One or more words did not match. Reveal your phrase and try again.');
+    }
+  });
+}
+
+function bindEvents() {
+  // Vault Gate tab switcher
+  document.querySelectorAll('[data-gate-tab]').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const which = tab.dataset.gateTab;
+      document.querySelectorAll('[data-gate-tab]').forEach((t) => t.classList.toggle('active', t.dataset.gateTab === which));
+      document.getElementById('gate-unlock-panel').style.display = 'none';
+      document.getElementById('gate-create-panel').style.display = which === 'create' ? 'flex' : 'none';
+      document.getElementById('gate-restore-panel').style.display = which === 'restore' ? 'flex' : 'none';
+    });
+  });
+
+  document.getElementById('btn-switch-to-new').addEventListener('click', () => {
+    document.getElementById('gate-tabs').style.display = 'grid';
+    document.getElementById('gate-unlock-panel').style.display = 'none';
+    document.getElementById('gate-create-panel').style.display = 'flex';
+  });
+
+  // Create New Real Wallet
+  document.getElementById('btn-create-vault').addEventListener('click', async () => {
+    const network = document.getElementById('create-network').value;
+    const pass = document.getElementById('create-passphrase').value;
+    const status = document.getElementById('gate-status');
+    const btn = document.getElementById('btn-create-vault');
+    if (!pass || pass.length < 6) {
+      status.textContent = 'Choose a passphrase of at least 6 characters to encrypt your vault.';
+      return;
+    }
+    btn.disabled = true;
+    try {
+      status.textContent = 'Generating real BIP-39 seed via Bark WebAssembly...';
+      const mnemonic = await createRealMnemonic();
+      await saveEncryptedVault({ mnemonic, network, passphrase: pass, settings: appState.settings });
+      await openLiveSession({ mnemonic, network });
+    } catch (err) {
+      status.textContent = `Could not create wallet: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Unlock Existing Encrypted Vault
+  document.getElementById('btn-unlock-vault').addEventListener('click', async () => {
+    const pass = document.getElementById('unlock-passphrase').value;
+    const status = document.getElementById('gate-status');
+    const btn = document.getElementById('btn-unlock-vault');
+    btn.disabled = true;
+    try {
+      status.textContent = 'Decrypting IndexedDB vault...';
+      const unlocked = await unlockEncryptedVault(pass);
+      await openLiveSession(unlocked);
+    } catch (err) {
+      status.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Restore from 12-word phrase or .barkvault encrypted capsule
+  document.getElementById('btn-restore-vault').addEventListener('click', async () => {
+    const network = document.getElementById('restore-network').value;
+    const fileInput = document.getElementById('restore-capsule-file');
+    const pass = document.getElementById('restore-passphrase').value;
+    const status = document.getElementById('gate-status');
+    const btn = document.getElementById('btn-restore-vault');
+
+    if (!pass || pass.length < 6) {
+      status.textContent = 'Enter a vault/capsule passphrase (min 6 characters).';
+      return;
+    }
+    btn.disabled = true;
+    try {
+      let mnemonic = document.getElementById('restore-mnemonic').value.trim();
+      let restoredNetwork = network;
+
+      if (fileInput.files && fileInput.files[0]) {
+        status.textContent = 'Decrypting .barkvault AES-256-GCM capsule...';
+        const raw = await fileInput.files[0].text();
+        const decrypted = await decryptRecoveryCapsule(JSON.parse(raw), pass);
+        mnemonic = Array.isArray(decrypted.mnemonic) ? decrypted.mnemonic.join(' ') : decrypted.mnemonic;
+        if (decrypted.network) restoredNetwork = decrypted.network;
+      }
+
+      const valid = await isValidRealMnemonic(mnemonic);
+      if (!valid) throw new Error('Invalid BIP-39 recovery phrase.');
+
+      await saveEncryptedVault({ mnemonic, network: restoredNetwork, passphrase: pass, seedVerified: true, settings: appState.settings });
+      await openLiveSession({ mnemonic, network: restoredNetwork, seedVerified: true });
+    } catch (err) {
+      status.textContent = `Restore failed: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Primary Navigation
+  const switchView = (viewName) => {
+    document.querySelectorAll('.view-panel').forEach((p) => p.classList.toggle('active', p.id === `view-${viewName}`));
+    document.querySelectorAll('[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === viewName));
+  };
+  document.querySelectorAll('[data-view]').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
+  document.getElementById('home-shield-strip').addEventListener('click', () => switchView('safety'));
+
+  // Units & Theme
+  document.querySelectorAll('.unit-btn[data-unit]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      appState.unit = btn.dataset.unit;
+      renderAll();
+    });
+  });
+  document.getElementById('hero-balance').addEventListener('click', () => {
+    const order = ['sats', 'btc', 'usd'];
+    appState.unit = order[(order.indexOf(appState.unit) + 1) % 3];
+    renderAll();
+  });
+  const toggleTheme = () => {
+    appState.theme = appState.theme === 'dark' ? 'light' : 'dark';
+    applyTheme();
+  };
+  document.getElementById('theme-toggle').addEventListener('click', toggleTheme);
+  document.getElementById('mobile-theme-btn').addEventListener('click', toggleTheme);
+
+  // Modal Close
+  document.querySelectorAll('[data-close-modal]').forEach((btn) => {
+    btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
+  });
+  document.querySelectorAll('.modal-backdrop').forEach((backdrop) => {
+    if (backdrop.id === 'vault-gate') return;
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) backdrop.classList.remove('open');
+    });
+  });
+
+  // Sync & Faucet Copy
+  document.getElementById('btn-sync-now').addEventListener('click', async () => {
+    showToast('Syncing Bark Ark server & Esplora...');
+    try {
+      await refreshSnapshotAndWatchtower();
+      showToast('Wallet synced with live chain tip!');
+    } catch (err) {
+      showToast(`Sync error: ${err.message}`);
+    }
+  });
+  document.getElementById('btn-copy-faucet-addr').addEventListener('click', async () => {
+    const addr = appState.snapshot?.arkAddress || '';
+    await navigator.clipboard?.writeText(addr).catch(() => {});
+    showToast('Copied real Signet Ark address! Paste it into Second\'s faucet.');
+  });
+
+  // Send Modal
+  document.getElementById('btn-open-send').addEventListener('click', () => {
+    openModal('modal-send');
+    evaluateSendForm();
+  });
+  const debouncedEval = () => {
+    clearTimeout(parseDebounce);
+    parseDebounce = setTimeout(evaluateSendForm, 180);
+  };
+  document.getElementById('send-dest').addEventListener('input', debouncedEval);
+  document.getElementById('send-amount').addEventListener('input', debouncedEval);
+  document.querySelectorAll('[data-preset]').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const destEl = document.getElementById('send-dest');
+      const amtEl = document.getElementById('send-amount');
+      if (chip.dataset.preset === 'spoof') {
+        destEl.value = 's\u0430toshi@trustedwallet.com';
+        amtEl.value = '250000';
+      } else if (chip.dataset.preset === 'self-ark' && appState.snapshot?.arkAddress) {
+        destEl.value = appState.snapshot.arkAddress;
+        amtEl.value = '1000';
+      }
+      evaluateSendForm();
+    });
+  });
+
+  // Hold-to-Send Button
+  const sendBtn = document.getElementById('btn-confirm-send');
+  const progressBar = document.getElementById('send-hold-progress');
+  const startHold = () => {
+    if (sendBtn.disabled) return;
+    if (sendBtn.dataset.needsHold !== '1') {
+      executeSendPayment();
+      return;
+    }
+    holdProgressPct = 0;
+    clearInterval(holdInterval);
+    holdInterval = setInterval(() => {
+      holdProgressPct += 6;
+      progressBar.style.width = `${Math.min(100, holdProgressPct)}%`;
+      if (holdProgressPct >= 100) {
+        clearInterval(holdInterval);
+        executeSendPayment();
+      }
+    }, 55);
+  };
+  const stopHold = () => {
+    clearInterval(holdInterval);
+    holdProgressPct = 0;
+    progressBar.style.width = '0%';
+  };
+  sendBtn.addEventListener('mousedown', startHold);
+  sendBtn.addEventListener('touchstart', (e) => { e.preventDefault(); startHold(); });
+  window.addEventListener('mouseup', stopHold);
+  window.addEventListener('touchend', stopHold);
+
+  // Receive Modal
+  document.getElementById('btn-open-receive').addEventListener('click', () => {
+    openModal('modal-receive');
+    refreshReceiveQr();
+  });
+  document.getElementById('recv-amount').addEventListener('input', () => {
+    clearTimeout(recvDebounce);
+    recvDebounce = setTimeout(refreshReceiveQr, 350);
+  });
+  document.getElementById('btn-copy-uri').addEventListener('click', async () => {
+    await navigator.clipboard?.writeText(appState.lastReceiveData?.uri || '').catch(() => {});
+    showToast('Copied real BIP-321 unified URI.');
+  });
+  document.getElementById('btn-copy-ark-only').addEventListener('click', async () => {
+    await navigator.clipboard?.writeText(appState.lastReceiveData?.arkAddress || appState.snapshot?.arkAddress || '').catch(() => {});
+    showToast('Copied Ark address.');
+  });
+  document.getElementById('btn-copy-l1-only').addEventListener('click', async () => {
+    await navigator.clipboard?.writeText(appState.lastReceiveData?.onchainAddress || appState.snapshot?.onchainAddress || '').catch(() => {});
+    showToast('Copied BDK Taproot L1 Reserve address.');
+  });
+
+  // Safety Shield Controls
+  document.getElementById('btn-refresh-now').addEventListener('click', async () => {
+    try {
+      showToast('Running Bark maintenanceRefresh()...');
+      await session.refreshVtxos(null);
+      await refreshSnapshotAndWatchtower();
+      showToast('Maintenance refresh check complete!');
+    } catch (err) {
+      showToast(`Refresh note: ${err.message}`);
+    }
+  });
+  document.getElementById('btn-consolidate-vtxos').addEventListener('click', async () => {
+    const ids = getSpendableVtxos().map((v) => v.id);
+    if (!ids.length) {
+      showToast('No spendable VTXOs to refresh yet.');
+      return;
+    }
+    try {
+      await session.refreshVtxos(ids);
+      await refreshSnapshotAndWatchtower();
+      showToast('Delegated refresh scheduled for all spendable VTXOs.');
+    } catch (err) {
+      showToast(`Refresh failed: ${err.message}`);
+    }
+  });
+  document.getElementById('btn-board-reserve').addEventListener('click', async () => {
+    const confirmed = appState.snapshot?.onchainBalance?.confirmedSats || 0;
+    if (confirmed < 5000) {
+      showToast('Fund your BDK Taproot L1 Reserve address first (need > 5,000 confirmed sats to board).');
+      return;
+    }
+    try {
+      const boardAmt = Math.max(1000, confirmed - 25000);
+      await session.boardFromOnchain(boardAmt);
+      await refreshSnapshotAndWatchtower();
+      showToast(`Boarded ${boardAmt.toLocaleString('en-US')} sats from L1 into Ark!`);
+    } catch (err) {
+      showToast(`Board error: ${err.message}`);
+    }
+  });
+
+  // Watchtower sync & dry-run verification
+  document.getElementById('btn-sync-watchtower').addEventListener('click', async () => {
+    await syncWatchtower();
+    showToast(
+      appState.watchtowerStatus.online
+        ? `Zero-Trust Watchtower synced (${appState.watchtowerStatus.armedVtxos} VTXO(s) armed).`
+        : 'Watchtower unreachable. Run `npm run watchtower`.'
+    );
+  });
+  document.getElementById('btn-test-watchtower').addEventListener('click', async () => {
+    if (!appState.snapshot?.fingerprint) return;
+    try {
+      const rep = await watchtower.checkVault(appState.snapshot.fingerprint, { dryRun: true, forceSimulateTrigger: true });
+      showToast(`Watchtower verified live Esplora tip #${rep.currentTip.toLocaleString('en-US')} (${rep.monitoredVtxoCount} VTXO(s) guarded).`);
+    } catch (err) {
+      showToast(`Watchtower check failed: ${err.message}`);
+    }
+  });
+
+  const downloadRealExitKit = async () => {
+    try {
+      const bundle = await session.buildPresignedWatchtowerBundle();
+      downloadJsonFile(`bark-presigned-exit-kit-${bundle.network.toLowerCase()}-${bundle.fingerprint}.json`, bundle);
+      showToast('Downloaded real Bark pre-signed emergency exit kit.');
+    } catch (err) {
+      showToast(`Export error: ${err.message}`);
+    }
+  };
+  document.getElementById('btn-download-exit-kit').addEventListener('click', downloadRealExitKit);
+  document.getElementById('btn-download-exit-modal').addEventListener('click', downloadRealExitKit);
+
+  // Real Unilateral Emergency Exit modal
+  document.getElementById('btn-open-exit-drill').addEventListener('click', () => {
+    document.getElementById('exit-modal-status').textContent = '';
+    openModal('modal-exit-drill');
+  });
+  document.getElementById('btn-run-real-exit').addEventListener('click', async () => {
+    const st = document.getElementById('exit-modal-status');
+    st.textContent = 'Starting real Bark unilateral exit...';
+    try {
+      const res = await session.startRealEmergencyExit();
+      st.textContent = `Exit started (${res.length} VTXO exit status entries). Check VTXO Coins for confirmation progress.`;
+      await refreshSnapshotAndWatchtower();
+    } catch (err) {
+      st.textContent = `Exit note: ${err.message}`;
+    }
+  });
+
+  // Cold Storage Offboard
+  document.getElementById('btn-sweep-now').addEventListener('click', async () => {
+    const addr = document.getElementById('input-cold-addr').value.trim();
+    if (!addr) {
+      showToast('Enter your cold storage Taproot address first.');
+      return;
+    }
+    try {
+      const res = await session.offboardAllToCold(addr);
+      await refreshSnapshotAndWatchtower();
+      showToast(`Offboarded all Ark funds to cold storage! Txid: ${res.txid.slice(0, 14)}...`);
+    } catch (err) {
+      showToast(`Offboard error: ${err.message}`);
+    }
+  });
+
+  // Seed & Capsule modals
+  document.getElementById('btn-open-seed').addEventListener('click', () => {
+    renderSeedModal();
+    openModal('modal-seed');
+  });
+  document.getElementById('btn-toggle-seed').addEventListener('click', () => {
+    const blurred = document.getElementById('seed-grid').classList.toggle('blurred');
+    document.getElementById('btn-toggle-seed').textContent = blurred ? 'Reveal Words' : 'Hide Words';
+  });
+  document.getElementById('btn-start-quiz').addEventListener('click', startSeedQuiz);
+
+  document.getElementById('btn-open-capsule').addEventListener('click', () => {
+    document.getElementById('capsule-feedback').innerHTML = '';
+    openModal('modal-capsule');
+  });
+  document.getElementById('btn-generate-capsule').addEventListener('click', async () => {
+    const pass = document.getElementById('capsule-passphrase').value;
+    const fb = document.getElementById('capsule-feedback');
+    try {
+      const bundle = await session.buildPresignedWatchtowerBundle();
+      const payload = {
+        mnemonic: appState.mnemonic,
+        network: appState.network,
+        fingerprint: bundle.fingerprint,
+        vtxoXpub: appState.snapshot?.debugInfo?.vtxoXpub,
+        encodedVtxos: bundle.encodedVtxos,
+        presignedExits: bundle.presignedExits,
+      };
+      const capsule = await encryptRecoveryCapsule(payload, pass);
+      const check = await decryptRecoveryCapsule(capsule, pass);
+      if (check.mnemonic !== appState.mnemonic) throw new Error('Verification mismatch');
+
+      downloadJsonFile(`bark-recovery-capsule-${bundle.fingerprint}.barkvault`, capsule);
+      await syncWatchtower(capsule);
+      appState.capsuleExported = true;
+      await updateVaultMeta({ capsuleExported: true });
+      renderAll();
+      fb.innerHTML = `<div class="callout safe"><strong>AES-256-GCM Capsule Verified, Downloaded &amp; Synced</strong><span>Opaque ciphertext uploaded to Watchtower (zero private keys exposed).</span></div>`;
+      showToast('Zero-Loss Recovery Capsule encrypted, verified, and synced!');
+    } catch (err) {
+      fb.innerHTML = `<div class="callout danger"><strong>${err.message}</strong></div>`;
+    }
+  });
+
+  // Settings persistence
+  const persistSettings = async () => {
+    appState.settings.homoglyphGuard = document.getElementById('toggle-homoglyph').checked;
+    appState.settings.undoBuffer = document.getElementById('toggle-undo-buffer').checked;
+    appState.settings.cooloffThresholdSat = Math.max(1000, parseInt(document.getElementById('input-cooloff-sats').value, 10) || 100000);
+    appState.settings.hotCapSat = Math.max(50000, parseInt(document.getElementById('input-hot-cap').value, 10) || 2000000);
+    appState.settings.coldAddress = document.getElementById('input-cold-addr').value.trim();
+    appState.settings.watchtowerUrl = document.getElementById('input-watchtower-url').value.trim() || '/watchtower-api';
+    watchtower.setBaseUrl(appState.settings.watchtowerUrl);
+    await updateVaultMeta({ settings: appState.settings });
+    renderAll();
+  };
+  ['toggle-homoglyph', 'toggle-undo-buffer', 'input-cooloff-sats', 'input-hot-cap', 'input-cold-addr', 'input-watchtower-url'].forEach((id) => {
+    document.getElementById(id).addEventListener('change', persistSettings);
+  });
+
+  // Lock & Wipe Vault
+  document.getElementById('btn-lock-vault').addEventListener('click', async () => {
+    await session.close();
+    appState.unlocked = false;
+    appState.mnemonic = '';
+    location.reload();
+  });
+  document.getElementById('btn-wipe-vault').addEventListener('click', async () => {
+    await session.close();
+    await clearEncryptedVault();
+    location.reload();
+  });
+}
+
+async function boot() {
+  applyTheme();
+  bindEvents();
+  const exists = await hasEncryptedVault();
+  if (exists) {
+    const meta = await getVaultMetadata();
+    document.getElementById('gate-tabs').style.display = 'none';
+    document.getElementById('gate-create-panel').style.display = 'none';
+    document.getElementById('gate-restore-panel').style.display = 'none';
+    document.getElementById('gate-unlock-panel').style.display = 'flex';
+    document.getElementById('gate-existing-meta').textContent =
+      `Encrypted ${meta?.network || 'Signet'} vault stored in IndexedDB (AES-256-GCM). Enter passphrase to unlock.`;
+  }
+}
+
+boot();
