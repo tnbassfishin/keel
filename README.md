@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://tnbassfishin.github.io/bark-zero-loss-wallet/"><strong>Open Live Signet / Mainnet PWA &nearr;</strong></a>
+  <a href="https://tnbassfishin.github.io/keel/"><strong>Open Live Signet / Mainnet PWA &nearr;</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="./SECURITY.md">Security Policy</a>
   &nbsp;&middot;&nbsp;
