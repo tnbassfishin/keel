@@ -420,61 +420,101 @@ function renderVtxoTreeSvg() {
     return;
   }
 
+  // Desktop SVG Blueprint Tree (larger, crisp typography)
   const width = 760;
-  const height = 236;
+  const height = 266;
   const leafSpacing = width / (active.length + 1);
   const rootX = width / 2;
-  const rootY = 34;
-  const branchLeftX = width * 0.31;
-  const branchRightX = width * 0.69;
-  const branchY = 104;
+  const rootY = 36;
+  const branchLeftX = width * 0.3;
+  const branchRightX = width * 0.7;
+  const branchY = 112;
 
-  let lines = `<path d="M ${rootX} ${rootY + 19} C ${rootX} 68, ${branchLeftX} 68, ${branchLeftX} ${branchY - 17}" fill="none" stroke="var(--border-strong)" stroke-width="2"/>`
-    + `<path d="M ${rootX} ${rootY + 19} C ${rootX} 68, ${branchRightX} 68, ${branchRightX} ${branchY - 17}" fill="none" stroke="var(--border-strong)" stroke-width="2"/>`;
+  let lines = `<path d="M ${rootX} ${rootY + 21} C ${rootX} 74, ${branchLeftX} 74, ${branchLeftX} ${branchY - 19}" fill="none" stroke="var(--border-strong)" stroke-width="2"/>`
+    + `<path d="M ${rootX} ${rootY + 21} C ${rootX} 74, ${branchRightX} 74, ${branchRightX} ${branchY - 19}" fill="none" stroke="var(--border-strong)" stroke-width="2"/>`;
   let nodes = '';
+
+  const leftBranchItems = [];
+  const rightBranchItems = [];
 
   active.forEach((v, idx) => {
     const lx = leafSpacing * (idx + 1);
-    const ly = 186;
-    const parentX = idx < Math.ceil(active.length / 2) ? branchLeftX : branchRightX;
+    const ly = 206;
+    const isLeft = idx < Math.ceil(active.length / 2);
+    const parentX = isLeft ? branchLeftX : branchRightX;
     const isSel = v.id === appState.selectedVtxoId;
     const blocksLeft = tip > 0 ? Math.max(0, v.expiryHeight - tip) : 0;
     const daysLeft = blocksLeft / BARK_CONSTANTS.BLOCKS_PER_DAY;
     const isExited = v.state?.type === 'exited';
 
     if (isSel) {
-      lines += `<path d="M ${rootX} ${rootY + 19} C ${rootX} 68, ${parentX} 68, ${parentX} ${branchY - 17}" fill="none" stroke="var(--accent-amber)" stroke-width="2.5"/>`;
+      lines += `<path d="M ${rootX} ${rootY + 21} C ${rootX} 74, ${parentX} 74, ${parentX} ${branchY - 19}" fill="none" stroke="var(--accent-amber)" stroke-width="2.5"/>`;
     }
-    lines += `<path d="M ${parentX} ${branchY + 17} C ${parentX} 144, ${lx} 144, ${lx} ${ly - 24}" fill="none" stroke="${isSel ? 'var(--accent-amber)' : isExited ? 'var(--safe-green)' : 'var(--border-strong)'}" stroke-width="${isSel ? 2.5 : 1.8}" ${isExited ? 'stroke-dasharray="4 3"' : ''}/>`;
+    lines += `<path d="M ${parentX} ${branchY + 19} C ${parentX} 154, ${lx} 154, ${lx} ${ly - 29}" fill="none" stroke="${isSel ? 'var(--accent-amber)' : isExited ? 'var(--safe-green)' : 'var(--border-strong)'}" stroke-width="${isSel ? 2.5 : 1.8}" ${isExited ? 'stroke-dasharray="4 3"' : ''}/>`;
 
     const safeVtxoId = escapeHtml(v.id);
+    const amountLabel = escapeHtml(formatAmount(v.amountSats, 'sats'));
     const badge = isExited ? 'ON L1 · Safe' : tip > 0 ? `${daysLeft.toFixed(1)}d · Depth ${Number(v.exitDepth) || 0}` : `Exp #${Number(v.expiryHeight) || 0}`;
+
+    const leafW = Math.min(176, Math.max(150, leafSpacing - 14));
     nodes += `
       <g class="tree-leaf-node" data-vtxo-id="${safeVtxoId}" style="cursor:pointer;">
-        <rect x="${lx - 86}" y="${ly - 24}" width="172" height="50" rx="13" fill="var(--bg-canvas)" stroke="${isSel ? 'var(--accent-amber)' : 'var(--border-strong)'}" stroke-width="${isSel ? 2 : 1.2}"/>
-        <text x="${lx}" y="${ly - 4}" text-anchor="middle" fill="var(--ink-primary)" font-size="12.5" font-weight="650" font-family="var(--font-sans)">${escapeHtml(formatAmount(v.amountSats, 'sats'))}</text>
-        <text x="${lx}" y="${ly + 14}" text-anchor="middle" fill="var(--safe-green)" font-size="11.5" font-weight="600" font-family="var(--font-sans)">${escapeHtml(badge)}</text>
+        <rect x="${lx - leafW / 2}" y="${ly - 29}" width="${leafW}" height="58" rx="12" fill="var(--bg-surface)" stroke="${isSel ? 'var(--accent-amber)' : 'var(--border-strong)'}" stroke-width="${isSel ? 2.2 : 1.4}"/>
+        <text x="${lx}" y="${ly - 5}" text-anchor="middle" fill="var(--ink-primary)" font-size="14.5" font-weight="700" font-family="var(--font-sans)">${amountLabel}</text>
+        <text x="${lx}" y="${ly + 16}" text-anchor="middle" fill="var(--safe-green)" font-size="12.5" font-weight="600" font-family="var(--font-mono)">${escapeHtml(badge)}</text>
       </g>
     `;
+
+    const mobileLeafHtml = `
+      <button type="button" class="vtxo-tree-leaf-mobile tree-leaf-node ${isSel ? 'selected' : ''} ${isExited ? 'exited' : ''}" data-vtxo-id="${safeVtxoId}">
+        <span class="vtxo-tree-leaf-amt">${amountLabel}</span>
+        <span class="vtxo-tree-leaf-meta">${escapeHtml(badge)}</span>
+      </button>
+    `;
+    if (isLeft) leftBranchItems.push(mobileLeafHtml);
+    else rightBranchItems.push(mobileLeafHtml);
   });
 
+  const mobileBranchesHtml = [
+    leftBranchItems.length
+      ? `<div class="vtxo-tree-branch">
+          <div class="vtxo-tree-branch-head">MuSig2 Branch A</div>
+          <div class="vtxo-tree-leaves">${leftBranchItems.join('')}</div>
+        </div>`
+      : '',
+    rightBranchItems.length
+      ? `<div class="vtxo-tree-branch">
+          <div class="vtxo-tree-branch-head">MuSig2 Branch B</div>
+          <div class="vtxo-tree-leaves">${rightBranchItems.join('')}</div>
+        </div>`
+      : '',
+  ].join('');
+
   container.innerHTML = `
-    <svg width="100%" viewBox="0 0 ${width} ${height}" style="max-width:780px;display:block;margin:0 auto;">
-      ${lines}
-      <g>
-        <rect x="${rootX - 122}" y="${rootY - 19}" width="244" height="38" rx="12" fill="var(--ink-primary)"/>
-        <text x="${rootX}" y="${rootY + 4}" text-anchor="middle" fill="var(--ink-inverse)" font-size="12.5" font-weight="650" font-family="var(--font-sans)">Bitcoin L1 Shared Root UTXO</text>
-      </g>
-      <g>
-        <rect x="${branchLeftX - 76}" y="${branchY - 17}" width="152" height="34" rx="11" fill="var(--bg-subtle)" stroke="var(--border-hairline)"/>
-        <text x="${branchLeftX}" y="${branchY + 4}" text-anchor="middle" fill="var(--ink-secondary)" font-size="12" font-weight="600" font-family="var(--font-sans)">MuSig2 Branch A</text>
-      </g>
-      <g>
-        <rect x="${branchRightX - 76}" y="${branchY - 17}" width="152" height="34" rx="11" fill="var(--bg-subtle)" stroke="var(--border-hairline)"/>
-        <text x="${branchRightX}" y="${branchY + 4}" text-anchor="middle" fill="var(--ink-secondary)" font-size="12" font-weight="600" font-family="var(--font-sans)">MuSig2 Branch B</text>
-      </g>
-      ${nodes}
-    </svg>
+    <div class="vtxo-tree-desktop">
+      <svg width="100%" viewBox="0 0 ${width} ${height}" style="max-width:780px;display:block;margin:0 auto;">
+        ${lines}
+        <g>
+          <rect x="${rootX - 142}" y="${rootY - 21}" width="284" height="42" rx="11" fill="var(--ink-primary)"/>
+          <text x="${rootX}" y="${rootY + 5}" text-anchor="middle" fill="var(--ink-inverse)" font-size="14" font-weight="700" font-family="var(--font-sans)">Bitcoin L1 Shared Root UTXO</text>
+        </g>
+        <g>
+          <rect x="${branchLeftX - 88}" y="${branchY - 19}" width="176" height="38" rx="10" fill="var(--bg-subtle)" stroke="var(--border-strong)"/>
+          <text x="${branchLeftX}" y="${branchY + 5}" text-anchor="middle" fill="var(--ink-primary)" font-size="13.5" font-weight="600" font-family="var(--font-sans)">MuSig2 Branch A</text>
+        </g>
+        <g>
+          <rect x="${branchRightX - 88}" y="${branchY - 19}" width="176" height="38" rx="10" fill="var(--bg-subtle)" stroke="var(--border-strong)"/>
+          <text x="${branchRightX}" y="${branchY + 5}" text-anchor="middle" fill="var(--ink-primary)" font-size="13.5" font-weight="600" font-family="var(--font-sans)">MuSig2 Branch B</text>
+        </g>
+        ${nodes}
+      </svg>
+    </div>
+    <div class="vtxo-tree-mobile" aria-label="Live VTXO Ownership Tree">
+      <div class="vtxo-tree-root">Bitcoin L1 Shared Root UTXO</div>
+      <div class="vtxo-tree-trunk">
+        ${mobileBranchesHtml}
+      </div>
+    </div>
   `;
 
   container.querySelectorAll('.tree-leaf-node').forEach((el) => {
