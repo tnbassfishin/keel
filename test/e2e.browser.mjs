@@ -284,4 +284,81 @@ describe('Keel Headless Browser E2E Suite', () => {
     assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`);
     await context.close();
   });
+
+  it('starts a live camera video stream cleanly, supports Flip/Retry Camera, and releases tracks on close', async () => {
+    const executablePath = resolveChromeExecutable();
+    const camBrowser = await chromium.launch({
+      headless: true,
+      executablePath,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--use-fake-device-for-media-stream',
+        '--use-fake-ui-for-media-stream',
+      ],
+    });
+
+    try {
+      const context = await camBrowser.newContext({ permissions: ['camera'] });
+      const page = await context.newPage();
+      const pageErrors = [];
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+
+      await page.route('https://mempool.space/api/v1/prices', (r) => r.abort());
+      await page.route('https://api.gemini.com/v1/pubticker/btcusd', (r) => r.abort());
+
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.evaluate(() => {
+        document.getElementById('vault-gate').classList.remove('open');
+      });
+
+      await page.click('#btn-open-send');
+      await page.click('#btn-open-qr-scan');
+
+      // Wait until live video stream actually plays frames with non-zero video dimensions
+      await page.waitForFunction(
+        () => {
+          const v = document.getElementById('qr-video');
+          return Boolean(v && v.srcObject && v.videoWidth > 0 && v.videoHeight > 0 && !v.paused);
+        },
+        { timeout: 8000 }
+      );
+
+      const statusText = await page.textContent('#qr-scan-status');
+      assert.match(statusText, /Align a Bitcoin/i);
+
+      // Flip Camera & Retry Camera should keep live video running without errors
+      await page.click('#btn-qr-flip');
+      await page.waitForFunction(
+        () => {
+          const v = document.getElementById('qr-video');
+          return Boolean(v && v.srcObject && v.videoWidth > 0 && !v.paused);
+        },
+        { timeout: 8000 }
+      );
+
+      await page.click('#btn-qr-retry');
+      await page.waitForFunction(
+        () => {
+          const v = document.getElementById('qr-video');
+          return Boolean(v && v.srcObject && v.videoWidth > 0 && !v.paused);
+        },
+        { timeout: 8000 }
+      );
+
+      // Closing modal must stop and clear srcObject completely
+      await page.click('[data-close-modal="modal-qr-scanner"]');
+      const cleared = await page.evaluate(() => {
+        const v = document.getElementById('qr-video');
+        return v.srcObject === null;
+      });
+      assert.equal(cleared, true, 'Camera srcObject should be cleared on modal close');
+      assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join('; ')}`);
+
+      await context.close();
+    } finally {
+      await camBrowser.close();
+    }
+  });
 });

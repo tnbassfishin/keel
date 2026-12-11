@@ -1507,21 +1507,28 @@ function bindEvents() {
     }
   };
 
-  const startCameraScanner = async (facingMode) => {
+  const startCameraScanner = async (facingMode, { preferExact = false } = {}) => {
     const statusEl = document.getElementById('qr-scan-status');
     const videoEl = document.getElementById('qr-video');
     statusEl.textContent = 'Starting camera...';
+    let reportedError = false;
     try {
       await qrScanner.start(videoEl, {
         facingMode,
+        preferExact,
         onResult: (text) => applyScannedQrText(text),
         onError: (err) => {
-          statusEl.textContent = err.message;
+          reportedError = true;
+          statusEl.textContent = err?.message || 'Camera unavailable. Use "Take Photo" or "Upload Image" below.';
         },
       });
-      statusEl.textContent = 'Align a Bitcoin, Ark, Lightning, or BIP-321 QR code inside the frame.';
-    } catch {
-      // Friendly error already displayed in statusEl via onError
+      if (qrScanner.running) {
+        statusEl.textContent = 'Align a Bitcoin, Ark, Lightning, or BIP-321 QR code inside the frame.';
+      }
+    } catch (err) {
+      if (!reportedError) {
+        statusEl.textContent = err?.message || 'Could not start camera. Use "Take Photo" or "Upload Image" below.';
+      }
     }
   };
 
@@ -1532,10 +1539,14 @@ function bindEvents() {
 
   document.getElementById('btn-qr-flip').addEventListener('click', () => {
     const nextFacing = qrScanner.facingMode === 'environment' ? 'user' : 'environment';
-    startCameraScanner(nextFacing);
+    startCameraScanner(nextFacing, { preferExact: true });
   });
 
-  document.getElementById('qr-file-input').addEventListener('change', async (e) => {
+  document.getElementById('btn-qr-retry')?.addEventListener('click', () => {
+    startCameraScanner(qrScanner.facingMode || 'environment');
+  });
+
+  const handleQrImageSelection = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
@@ -1547,7 +1558,10 @@ function bindEvents() {
     } catch (err) {
       statusEl.textContent = err.message;
     }
-  });
+  };
+
+  document.getElementById('qr-file-input').addEventListener('change', handleQrImageSelection);
+  document.getElementById('qr-camera-input')?.addEventListener('change', handleQrImageSelection);
   document.querySelectorAll('[data-preset]').forEach((chip) => {
     chip.addEventListener('click', () => {
       const destEl = document.getElementById('send-dest');

@@ -8,7 +8,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Keel" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none';" />
   <title>Keel — Zero-Loss Bitcoin Wallet</title>
   <meta name="description" content="Keel is a calm, self-custodial Bitcoin Ark & Lightning wallet built on Bark with zero-loss protections: delegated auto-refresh, pre-signed offline emergency exits, encrypted capsules, and mistake-proof sends." />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -639,15 +639,18 @@
         <button class="icon-close" data-close-modal="modal-qr-scanner" type="button" aria-label="Close">&times;</button>
       </div>
       <div class="qr-scanner-stage">
-        <video class="qr-scanner-video" id="qr-video" muted playsinline></video>
+        <video class="qr-scanner-video" id="qr-video" autoplay muted playsinline></video>
         <div class="qr-reticle" aria-hidden="true"></div>
       </div>
       <div id="qr-scan-status" style="font-size:12.5px;color:var(--ink-secondary);text-align:center;">Point camera at a Bitcoin, Ark, Lightning, or BIP-321 QR code.</div>
-      <div class="button-group" style="justify-content:space-between;">
+      <div class="button-group" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
         <button class="btn btn-secondary btn-sm" id="btn-qr-flip" type="button">Flip Camera</button>
-        <label class="btn btn-secondary btn-sm" for="qr-file-input" style="cursor:pointer;">Scan QR Image</label>
+        <button class="btn btn-secondary btn-sm" id="btn-qr-retry" type="button">Retry Camera</button>
+        <label class="btn btn-primary btn-sm" for="qr-camera-input" style="cursor:pointer;">Take Photo</label>
+        <input id="qr-camera-input" type="file" accept="image/*" capture="environment" style="display:none;" />
+        <label class="btn btn-secondary btn-sm" for="qr-file-input" style="cursor:pointer;">Upload Image</label>
         <input id="qr-file-input" type="file" accept="image/*" style="display:none;" />
-        <button class="btn btn-ghost" data-close-modal="modal-qr-scanner" type="button">Cancel</button>
+        <button class="btn btn-ghost btn-sm" data-close-modal="modal-qr-scanner" type="button">Cancel</button>
       </div>
     </div>
   </div>
